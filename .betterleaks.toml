@@ -1,0 +1,14 @@
+title = "tg-mtproto-rss betterleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Example configuration templates and synthetic unit-test tokens"
+paths = [
+  '''^config/tg-mtproto-rss\.example\.toml$''',
+  '''^src/.+\.rs$''',
+]
+regexes = [
+  '''(CHANGE_ME|replace-with-random|test-token|secret-token|deadbeef)''',
+]
