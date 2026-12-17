@@ -2205,6 +2205,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "chrono",
+ "critical-section",
  "grammers-client",
  "grammers-mtsender",
  "grammers-session",

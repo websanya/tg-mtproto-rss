@@ -25,6 +25,7 @@ grammers-client = { version = "0.12", default-features = false }
 grammers-mtsender = { version = "0.12", features = ["proxy"] }
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
 rpassword = "7"
+critical-section = { version = "1", features = ["std"] }
 
 [profile.release]
 opt-level = "z"
