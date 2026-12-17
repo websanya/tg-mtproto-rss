@@ -606,6 +606,7 @@ fn build_router(state: AppState) -> Router {
 
 #[tokio::main]
 async fn main() {
+    // nosemgrep: rust.lang.security.args.args -- CLI flag parsing only, argv[0] is skipped
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let flags = parse_args(&argv);
 

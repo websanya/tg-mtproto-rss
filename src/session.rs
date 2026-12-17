@@ -243,6 +243,7 @@ mod tests {
     use super::*;
 
     fn tmp_path(tag: &str) -> PathBuf {
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir -- unit test scratch dir scoped by PID and test tag
         let dir = std::env::temp_dir().join(format!(
             "tg-mtproto-rss-session-{}-{}",
             std::process::id(),
