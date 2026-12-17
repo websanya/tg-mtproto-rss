@@ -1,6 +1,8 @@
 //! SQLite-backed post store + RSS 2.0 rendering for `tg-mtproto-rss`.
 
-use chrono::DateTime;
+use jiff::fmt::rfc2822;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use rusqlite::Connection;
 
 /// One channel message rendered as an RSS item.
@@ -151,8 +153,8 @@ pub fn xml_escape(s: &str) -> String {
 }
 
 fn rfc2822_from_rfc3339(iso: &str) -> String {
-    DateTime::parse_from_rfc3339(iso)
-        .map(|dt| dt.to_rfc2822())
+    iso.parse::<Timestamp>()
+        .and_then(|ts| rfc2822::to_string(&ts.to_zoned(TimeZone::UTC)))
         .unwrap_or_else(|_| iso.to_string())
 }
 
