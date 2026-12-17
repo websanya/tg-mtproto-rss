@@ -1,0 +1,29 @@
+[Unit]
+Description=Passive MTProto Telegram-to-RSS bridge
+Documentation=file:/etc/tg-mtproto-rss/config.toml
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=tg-mtproto-rss
+Group=tg-mtproto-rss
+EnvironmentFile=/etc/tg-mtproto-rss/runtime.env
+ExecStart=/usr/local/bin/tg-mtproto-rss --config /etc/tg-mtproto-rss/config.toml
+Restart=always
+RestartSec=10
+
+StateDirectory=tg-mtproto-rss
+StateDirectoryMode=0700
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/tg-mtproto-rss
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target
