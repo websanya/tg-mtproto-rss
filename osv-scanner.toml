@@ -1,3 +1,8 @@
 # OSV-Scanner configuration.
-# All security vulnerabilities and advisories are strictly blocking.
+# Only RustSec informational `unmaintained` notices (no CVE, no CVSS, no fix)
+# pulled transitively by upstream crates are listed here.
+# All actual security vulnerabilities remain strictly blocking.
 
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "Informational unmaintained notice for chrono (no security vulnerability); transitive via grammers-session -> serde_with default features."
