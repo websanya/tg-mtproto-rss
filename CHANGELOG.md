@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.0] - 2026-12-18
+
+### Security
+- Encrypt `session.json` at rest using Encrypt-then-MAC (`ChaCha20` + `HMAC-SHA256`) with a 64-hex-char `TG_SESSION_KEY`, rejecting plaintext sessions in daemon mode and allowing legacy migration only in `--login`.
+- Hold an exclusive advisory lock (`session.json.lock`) to prevent concurrent access (`AUTH_KEY_DUPLICATED`).
+- Stop with exit code `78` (`RestartPreventExitStatus=78` in systemd) on fatal auth/config errors (`AUTH_KEY_DUPLICATED`, `AUTH_KEY_UNREGISTERED`, `SESSION_REVOKED`, `USER_DEACTIVATED`, `USER_DEACTIVATED_BAN`, bad `TG_SESSION_KEY` or MAC failure).
+
+### Added
+- Explicit `FLOOD_WAIT` / `FLOOD_PREMIUM_WAIT` handling with random jitter, realistic `ConnectionParams`, one-time channel peer-cache warmup (`peer_cache_warmed`), and cancellation-safe periodic `pts` sync every 60 seconds.
+- `Update::MessageEdited` handling, public `https://t.me/<username>/<msg_id>` links, UTF-16 offset HTML conversion for Telegram entities (blocking non-`http(s)` schemes), read-time album merging (`grouped_id`) with stable `<guid>`, and media-only placeholders.
+- `LICENSE-APACHE` file to match `MIT OR Apache-2.0` dual licensing, plus explicit userbot ToS ban-risk documentation in `README.md` and `README.ru.md`.
+
+### Changed
+- Migrated timestamp formatting from `chrono` to `jiff`.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added
