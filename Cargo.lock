@@ -198,6 +198,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
+ "cipher",
  "cpufeatures",
  "rand_core",
 ]
@@ -2202,15 +2203,20 @@ name = "tg-mtproto-rss"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chacha20",
  "critical-section",
+ "getrandom 0.4.4",
  "grammers-client",
  "grammers-mtsender",
  "grammers-session",
+ "grammers-tl-types",
+ "hmac",
  "jiff 0.2.46",
  "rpassword",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
  "tracing",

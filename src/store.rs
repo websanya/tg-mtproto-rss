@@ -1,5 +1,7 @@
 //! SQLite-backed post store + RSS 2.0 rendering for `tg-mtproto-rss`.
 
+use std::collections::HashMap;
+
 use jiff::fmt::rfc2822;
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
@@ -10,6 +12,7 @@ use rusqlite::Connection;
 pub struct Post {
     pub channel_id: i64,
     pub msg_id: i64,
+    pub grouped_id: Option<i64>,
     pub title: String,
     pub body: String,
     /// RFC 3339 timestamp (as delivered by `msg.date()`).
@@ -51,6 +54,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS posts (
                  channel_id   INTEGER NOT NULL,
                  msg_id       INTEGER NOT NULL,
+                 grouped_id   INTEGER,
                  title        TEXT    NOT NULL,
                  body         TEXT    NOT NULL,
                  published_at TEXT    NOT NULL,
@@ -60,16 +64,34 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_posts_channel_msg
                  ON posts(channel_id, msg_id DESC);",
         )?;
+        // Backward-compatible migration for existing DBs created before `grouped_id`.
+        let has_grouped: bool = self
+            .conn
+            .prepare("PRAGMA table_info(posts)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "grouped_id");
+        if !has_grouped {
+            self.conn
+                .execute("ALTER TABLE posts ADD COLUMN grouped_id INTEGER", [])?;
+        }
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_posts_channel_group
+                 ON posts(channel_id, grouped_id)
+                 WHERE grouped_id IS NOT NULL",
+            [],
+        )?;
         Ok(())
     }
 
-    /// Insert-or-replace a post, then prune the channel down to its latest
-    /// `max_keep` messages (ring-buffer semantics keyed on `msg_id DESC`).
+    /// Insert-or-update an individual message row (preserving each album item separately
+    /// so edits and out-of-order `catch_up` remain lossless), then prune raw rows.
     pub fn insert_post(&self, post: &Post, max_keep: usize) -> Result<(), rusqlite::Error> {
         self.conn.execute(
-            "INSERT INTO posts (channel_id, msg_id, title, body, published_at, link)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO posts (channel_id, msg_id, grouped_id, title, body, published_at, link)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(channel_id, msg_id) DO UPDATE SET
+                 grouped_id   = COALESCE(excluded.grouped_id, posts.grouped_id),
                  title        = excluded.title,
                  body         = excluded.body,
                  published_at = excluded.published_at,
@@ -77,12 +99,15 @@ impl Store {
             (
                 &post.channel_id,
                 &post.msg_id,
+                &post.grouped_id,
                 &post.title,
                 &post.body,
                 &post.published_at,
                 &post.link,
             ),
         )?;
+        // Keep extra headroom for multi-item albums so pruning never drops visible items early.
+        let raw_keep = max_keep.saturating_mul(4).max(max_keep) as i64;
         self.conn.execute(
             "DELETE FROM posts
              WHERE channel_id = ?1
@@ -92,30 +117,73 @@ impl Store {
                    ORDER BY msg_id DESC
                    LIMIT ?2
                )",
-            (post.channel_id, max_keep as i64),
+            (post.channel_id, raw_keep),
         )?;
         Ok(())
     }
 
+    /// Return up to `limit` logical posts (newest first), merging album items that share
+    /// `(channel_id, grouped_id)` on read under the earliest `msg_id` so `<guid>` stays stable.
     pub fn list_posts(&self, channel_id: i64, limit: i64) -> Result<Vec<Post>, rusqlite::Error> {
+        let raw_limit = limit.saturating_mul(4).max(limit);
         let mut stmt = self.conn.prepare(
-            "SELECT channel_id, msg_id, title, body, published_at, link
-             FROM posts
-             WHERE channel_id = ?1
-             ORDER BY msg_id DESC
-             LIMIT ?2",
+            "SELECT channel_id, msg_id, grouped_id, title, body, published_at, link
+             FROM (
+                 SELECT channel_id, msg_id, grouped_id, title, body, published_at, link
+                 FROM posts
+                 WHERE channel_id = ?1
+                 ORDER BY msg_id DESC
+                 LIMIT ?2
+             )
+             ORDER BY msg_id ASC",
         )?;
-        let rows = stmt.query_map((channel_id, limit), |row| {
-            Ok(Post {
-                channel_id: row.get(0)?,
-                msg_id: row.get(1)?,
-                title: row.get(2)?,
-                body: row.get(3)?,
-                published_at: row.get(4)?,
-                link: row.get(5)?,
-            })
-        })?;
-        rows.collect()
+        let rows: Vec<Post> = stmt
+            .query_map((channel_id, raw_limit), |row| {
+                Ok(Post {
+                    channel_id: row.get(0)?,
+                    msg_id: row.get(1)?,
+                    grouped_id: row.get(2)?,
+                    title: row.get(3)?,
+                    body: row.get(4)?,
+                    published_at: row.get(5)?,
+                    link: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut merged: Vec<Post> = Vec::with_capacity(rows.len());
+        let mut group_idx: HashMap<i64, usize> = HashMap::new();
+
+        for row in rows {
+            if let Some(gid) = row.grouped_id {
+                if let Some(&idx) = group_idx.get(&gid) {
+                    let target = &mut merged[idx];
+                    if (target.title.trim().is_empty() || target.title.starts_with('['))
+                        && !row.title.trim().is_empty()
+                        && !row.title.starts_with('[')
+                    {
+                        target.title = row.title;
+                    }
+                    if !row.body.trim().is_empty() && !target.body.contains(&row.body) {
+                        if target.body.trim().is_empty() {
+                            target.body = row.body;
+                        } else {
+                            target.body.push_str("<br/>\n");
+                            target.body.push_str(&row.body);
+                        }
+                    }
+                    continue;
+                }
+                group_idx.insert(gid, merged.len());
+            }
+            merged.push(row);
+        }
+
+        merged.sort_by_key(|a| std::cmp::Reverse(a.msg_id));
+        if limit >= 0 {
+            merged.truncate(limit as usize);
+        }
+        Ok(merged)
     }
 }
 
@@ -209,6 +277,7 @@ mod tests {
         Post {
             channel_id,
             msg_id,
+            grouped_id: None,
             title: derive_title(body),
             body: body.to_string(),
             published_at: "2024-01-02T03:04:05+00:00".to_string(),
@@ -219,27 +288,27 @@ mod tests {
     #[test]
     fn ring_buffer_pruning_keeps_latest() {
         let store = Store::open_in_memory().unwrap();
-        for id in 1..=10 {
+        for id in 1..=20 {
             store
                 .insert_post(&sample(-100, id, &format!("msg {id}")), 3)
                 .unwrap();
         }
-        let posts = store.list_posts(-100, 100).unwrap();
+        let posts = store.list_posts(-100, 3).unwrap();
         assert_eq!(posts.len(), 3);
-        assert_eq!(posts[0].msg_id, 10);
-        assert_eq!(posts[1].msg_id, 9);
-        assert_eq!(posts[2].msg_id, 8);
+        assert_eq!(posts[0].msg_id, 20);
+        assert_eq!(posts[1].msg_id, 19);
+        assert_eq!(posts[2].msg_id, 18);
     }
 
     #[test]
     fn pruning_is_per_channel() {
         let store = Store::open_in_memory().unwrap();
-        for id in 1..=5 {
+        for id in 1..=12 {
             store.insert_post(&sample(1, id, "a"), 2).unwrap();
             store.insert_post(&sample(2, id, "b"), 2).unwrap();
         }
-        assert_eq!(store.list_posts(1, 100).unwrap().len(), 2);
-        assert_eq!(store.list_posts(2, 100).unwrap().len(), 2);
+        assert_eq!(store.list_posts(1, 2).unwrap().len(), 2);
+        assert_eq!(store.list_posts(2, 2).unwrap().len(), 2);
     }
 
     #[test]
@@ -250,6 +319,38 @@ mod tests {
         let posts = store.list_posts(7, 10).unwrap();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].body, "second body");
+    }
+
+    #[test]
+    fn album_items_merge_on_read_and_survive_edits_and_out_of_order() {
+        let store = Store::open_in_memory().unwrap();
+        // Insert out-of-order: second album photo arrives before the first.
+        let mut p2 = sample(7, 11, "[Photo]");
+        p2.grouped_id = Some(999);
+        let mut p1 = sample(7, 10, "Album caption");
+        p1.grouped_id = Some(999);
+        store.insert_post(&p2, 50).unwrap();
+        store.insert_post(&p1, 50).unwrap();
+
+        let posts = store.list_posts(7, 10).unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].msg_id, 10);
+        assert_eq!(posts[0].title, "Album caption");
+        assert!(posts[0].body.contains("Album caption"));
+        assert!(posts[0].body.contains("[Photo]"));
+
+        // Edit the first album item: second item must still be present and not duplicated.
+        let mut p1_edited = sample(7, 10, "Updated caption");
+        p1_edited.grouped_id = Some(999);
+        store.insert_post(&p1_edited, 50).unwrap();
+
+        let posts = store.list_posts(7, 10).unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].msg_id, 10);
+        assert_eq!(posts[0].title, "Updated caption");
+        assert!(posts[0].body.contains("Updated caption"));
+        assert!(posts[0].body.contains("[Photo]"));
+        assert!(!posts[0].body.contains("Album caption"));
     }
 
     #[test]

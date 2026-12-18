@@ -11,7 +11,8 @@ Group=tg-mtproto-rss
 EnvironmentFile=/etc/tg-mtproto-rss/runtime.env
 ExecStart=/usr/local/bin/tg-mtproto-rss --config /etc/tg-mtproto-rss/config.toml
 Restart=always
-RestartSec=10
+RestartSec=15
+RestartPreventExitStatus=78
 
 StateDirectory=tg-mtproto-rss
 StateDirectoryMode=0700

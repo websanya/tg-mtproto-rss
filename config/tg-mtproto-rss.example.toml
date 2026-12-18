@@ -1,18 +1,21 @@
-# tg-mtproto-rss — passive MTProto Telegram-to-RSS bridge (no polling)
+# tg-mtproto-rss: passive MTProto Telegram-to-RSS bridge (no polling)
 #
 # Secrets are NEVER stored in this file; provide them via environment variables:
-#   TG_API_ID      — integer API ID from https://my.telegram.org
-#   TG_API_HASH    — API hash from https://my.telegram.org
-#   TG_RSS_TOKEN   — Bearer token required on GET /feed/<slug>
+#   TG_API_ID       integer API ID from https://my.telegram.org
+#   TG_API_HASH     API hash from https://my.telegram.org
+#   TG_SESSION_KEY  64 hex chars (32 random bytes: `openssl rand -hex 32`) for session encryption
+#   TG_RSS_TOKEN    Bearer token required on GET /feed/<slug>
 
 listen = "127.0.0.1:18106"
 db_path = "/var/lib/tg-mtproto-rss/posts.db"
 session_path = "/var/lib/tg-mtproto-rss/session.json"
 proxy_url = "socks5://127.0.0.1:10815"
+device_model = "Linux Workstation"
+system_version = "Linux 6.12"
 max_posts_per_channel = 50
 
 # Run `tg-mtproto-rss --config /etc/tg-mtproto-rss/config.toml --login` once
-# with your spare Telegram account to authorize and print channel IDs.
+# with a spare Telegram account to authorize and print channel IDs.
 #
 # [[channels]]
 # slug = "private-channel-1"

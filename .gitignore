@@ -7,6 +7,11 @@
 .env*
 runtime.env
 session.json
+session.json.tmp
+session.json.lock
+*.session
+*.session.tmp
+*.session.lock
 *.key
 *.pem
 *.crt

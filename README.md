@@ -4,15 +4,17 @@
 
 A passive, event-driven MTProto Telegram-to-RSS bridge written in Rust on top of `grammers`. It listens for incoming channel posts and serves them as authenticated RSS 2.0 feeds from a local SQLite ring buffer.
 
-This tool connects as a Telegram client using your own `api_id` and `api_hash`. It never polls or scrapes channel history (only passive update subscriptions), which lowers flood risk, but you remain responsible for following Telegram's Terms of Service. Use a dedicated account and keep `session.json` private.
+This tool connects as a Telegram user client using your own `api_id` and `api_hash`. It never polls or scrapes channel history (only passive update subscriptions), which lowers flood risk, but **running any MTProto userbot carries real account ban risk under Telegram's Terms of Service**. Use a dedicated spare account with a real SIM, keep `session.json` private, and never run two processes against the same session file.
 
 ## How it works
 
-- Subscribes to live MTProto updates via `grammers-client` with zero polling loops and zero `GetHistory` calls.
+- Subscribes to live MTProto updates (`NewMessage` and `MessageEdited`) via `grammers-client` with zero polling loops and zero `GetHistory` calls.
+- Encrypts `session.json` at rest (`ChaCha20` + `HMAC-SHA256` Encrypt-then-MAC using a 64-hex-char `TG_SESSION_KEY` from `openssl rand -hex 32`), enforces `0600` permissions, and holds an exclusive OS file lock (`session.json.lock`) to prevent `AUTH_KEY_DUPLICATED`.
+- Honors `FLOOD_WAIT_X` with jitter instead of tight retry loops, exits with code `78` (`RestartPreventExitStatus=78`) on fatal auth errors (`AUTH_KEY_DUPLICATED`, `SESSION_REVOKED`, `USER_DEACTIVATED_BAN`), and persists `pts` state every 60 seconds.
+- Converts Telegram formatting entities to safe HTML using exact UTF-16 code-unit offsets, merges album items (`grouped_id`) under the earliest `<guid>`, and emits clean placeholders (`[Photo]`, `[Document]`, etc.) for media-only posts.
 - Supports routing MTProto traffic through a SOCKS5 proxy (`proxy_url = "socks5://127.0.0.1:1080"`).
 - Keeps the latest N posts per configured channel in bundled SQLite (`max_posts_per_channel`, WAL mode).
-- Reads 2FA passwords without terminal echo (`rpassword`) and writes `session.json` with `0600` permissions.
-- Binds `127.0.0.1:18106` by default and fails closed without `TG_RSS_TOKEN` on `/feed/:slug`.
+- Reads 2FA passwords without terminal echo (`rpassword`), binds `127.0.0.1:18106` by default, and fails closed without `TG_RSS_TOKEN` on `/feed/:slug`.
 - Ships with a hardened non-root systemd unit (`deploy/tg-mtproto-rss.service`).
 
 ## Non-goals
@@ -47,4 +49,4 @@ gh attestation verify tg-mtproto-rss-x86_64-unknown-linux-gnu --repo websanya/tg
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or Apache-2.0 at your option.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.

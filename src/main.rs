@@ -3,6 +3,7 @@
 //! tg-mtproto-rss — MTProto bridge that turns Telegram channel updates into RSS feeds.
 //! Passive update stream only (zero polling); secrets come exclusively from env vars.
 
+mod entities;
 mod session;
 mod store;
 mod telemetry;
@@ -10,6 +11,7 @@ mod telemetry;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::Path as AxumPath;
 use axum::extract::State;
@@ -20,13 +22,26 @@ use axum::routing::get;
 use axum::Json;
 use axum::Router;
 
+use grammers_client::media::Media;
 use grammers_client::message::Message;
 use grammers_client::{Client, SignInError};
-use grammers_mtsender::{ConnectionParams, SenderPool, SenderPoolFatHandle, UpdatesConfiguration};
+use grammers_mtsender::{
+    ConnectionParams, InvocationError, SenderPool, SenderPoolFatHandle, UpdatesConfiguration,
+};
+use grammers_session::types::PeerId;
 use grammers_session::updates::UpdatesLike;
+use grammers_session::Session;
 use telemetry::MetricsRegistry;
 
+use session::SessionKey;
 use store::{Post, Store};
+
+/// Exit code signaling a fatal MTProto auth/session error (`AUTH_KEY_DUPLICATED`,
+/// `USER_DEACTIVATED_BAN`, `SESSION_REVOKED`, `AUTH_KEY_UNREGISTERED`).
+/// Paired with `RestartPreventExitStatus=78` in `deploy/tg-mtproto-rss.service`.
+const EXIT_FATAL_AUTH: i32 = 78;
+
+const STATE_SYNC_INTERVAL: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
 // Config
@@ -39,6 +54,9 @@ pub struct BridgeConfig {
     pub db_path: String,
     pub session_path: String,
     pub proxy_url: Option<String>,
+    pub device_model: String,
+    pub system_version: String,
+    pub app_version: String,
     pub max_posts_per_channel: usize,
     pub channels: Vec<ChannelConfig>,
 }
@@ -50,6 +68,9 @@ impl Default for BridgeConfig {
             db_path: "/var/lib/tg-mtproto-rss/posts.db".to_string(),
             session_path: "/var/lib/tg-mtproto-rss/session.json".to_string(),
             proxy_url: None,
+            device_model: "Linux Workstation".to_string(),
+            system_version: "Linux 6.12".to_string(),
+            app_version: concat!("tg-mtproto-rss ", env!("CARGO_PKG_VERSION")).to_string(),
             max_posts_per_channel: 50,
             channels: Vec::new(),
         }
@@ -90,12 +111,88 @@ fn load_config(path: &str) -> Result<BridgeConfig, String> {
 }
 
 // ---------------------------------------------------------------------------
+// MTProto error classification (FLOOD_WAIT & fatal auth errors)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+enum MtprotoErrorKind {
+    FloodWait(u64),
+    FatalAuth(&'static str),
+    Other,
+}
+
+const FATAL_AUTH_ERRORS: &[&str] = &[
+    "AUTH_KEY_DUPLICATED",
+    "AUTH_KEY_UNREGISTERED",
+    "SESSION_REVOKED",
+    "USER_DEACTIVATED",
+    "USER_DEACTIVATED_BAN",
+];
+
+fn classify_rpc_name(name: &str, value: Option<u32>) -> MtprotoErrorKind {
+    if name == "FLOOD_WAIT" || name == "FLOOD_PREMIUM_WAIT" {
+        return MtprotoErrorKind::FloodWait(u64::from(value.unwrap_or(30)));
+    }
+    for &fatal in FATAL_AUTH_ERRORS {
+        if name == fatal {
+            return MtprotoErrorKind::FatalAuth(fatal);
+        }
+    }
+    MtprotoErrorKind::Other
+}
+
+fn classify_invocation_error(err: &InvocationError) -> MtprotoErrorKind {
+    match err {
+        InvocationError::Rpc(rpc) => classify_rpc_name(&rpc.name, rpc.value),
+        _ => MtprotoErrorKind::Other,
+    }
+}
+
+fn flood_jitter_secs() -> u64 {
+    let mut b = [0u8; 1];
+    let _ = getrandom::fill(&mut b);
+    1 + u64::from(b[0] % 5)
+}
+
+#[derive(Debug)]
+struct RunError {
+    message: String,
+    exit_code: i32,
+}
+
+impl RunError {
+    fn normal(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            exit_code: 1,
+        }
+    }
+
+    fn fatal_auth(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            exit_code: EXIT_FATAL_AUTH,
+        }
+    }
+
+    fn from_invocation(ctx: &str, err: InvocationError) -> Self {
+        match classify_invocation_error(&err) {
+            MtprotoErrorKind::FatalAuth(name) => Self::fatal_auth(format!(
+                "{ctx}: fatal Telegram session error ({name}); stopping without retry — resolve cause and re-run --login"
+            )),
+            _ => Self::normal(format!("{ctx}: {err}")),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Secrets (env only)
 // ---------------------------------------------------------------------------
 
 struct Secrets {
     api_id: i32,
     api_hash: String,
+    session_key: SessionKey,
     token: String,
 }
 
@@ -109,6 +206,9 @@ fn load_secrets(require_token: bool) -> Result<Secrets, String> {
         .parse::<i32>()
         .map_err(|_| "TG_API_ID must be an integer".to_string())?;
     let api_hash = env_nonempty("TG_API_HASH").ok_or("TG_API_HASH is not set")?;
+    let raw_key = env_nonempty("TG_SESSION_KEY")
+        .ok_or("TG_SESSION_KEY is not set (required: 64 hex chars from `openssl rand -hex 32`)")?;
+    let session_key = SessionKey::from_hex(&raw_key)?;
     let token = if require_token {
         env_nonempty("TG_RSS_TOKEN").ok_or("TG_RSS_TOKEN is not set")?
     } else {
@@ -117,6 +217,7 @@ fn load_secrets(require_token: bool) -> Result<Secrets, String> {
     Ok(Secrets {
         api_id,
         api_hash,
+        session_key,
         token,
     })
 }
@@ -175,10 +276,15 @@ fn parse_args(argv: &[String]) -> CliFlags {
 // Shared session/pool bootstrap
 // ---------------------------------------------------------------------------
 
-fn build_session(cfg: &BridgeConfig) -> Result<Arc<session::FileSession>, String> {
-    Ok(Arc::new(session::FileSession::open(Path::new(
-        &cfg.session_path,
-    ))?))
+fn build_session(
+    cfg: &BridgeConfig,
+    key: SessionKey,
+    allow_plaintext_migration: bool,
+) -> Result<Arc<session::FileSession>, RunError> {
+    Ok(Arc::new(
+        session::FileSession::open(Path::new(&cfg.session_path), key, allow_plaintext_migration)
+            .map_err(RunError::fatal_auth)?,
+    ))
 }
 
 fn build_pool(
@@ -192,6 +298,9 @@ fn build_pool(
     Client,
 ) {
     let params = ConnectionParams {
+        device_model: cfg.device_model.clone(),
+        system_version: cfg.system_version.clone(),
+        app_version: cfg.app_version.clone(),
         proxy_url: cfg.proxy_url.clone(),
         ..ConnectionParams::default()
     };
@@ -221,16 +330,16 @@ fn prompt_line(label: &str) -> Result<String, String> {
 // --login
 // ---------------------------------------------------------------------------
 
-async fn do_login(cfg: &BridgeConfig) -> Result<(), String> {
-    let secrets = load_secrets(false)?;
-    let session = build_session(cfg)?;
+async fn do_login(cfg: &BridgeConfig) -> Result<(), RunError> {
+    let secrets = load_secrets(false).map_err(RunError::fatal_auth)?;
+    let session = build_session(cfg, secrets.session_key.clone(), true)?;
     let (pool_task, _updates, handle, client) = build_pool(cfg, session, secrets.api_id);
 
     let outcome = async {
         if client
             .is_authorized()
             .await
-            .map_err(|e| format!("is_authorized: {e}"))?
+            .map_err(|e| RunError::from_invocation("is_authorized", e))?
         {
             println!("already authorized — session is valid");
             return Ok(());
@@ -238,28 +347,31 @@ async fn do_login(cfg: &BridgeConfig) -> Result<(), String> {
 
         let phone = match env_nonempty("TG_PHONE") {
             Some(p) => p,
-            None => prompt_line("Phone number (e.g. +1234567890): ")?,
+            None => prompt_line("Phone number (e.g. +1234567890): ").map_err(RunError::normal)?,
         };
 
         let login_token = client
             .request_login_code(&phone, &secrets.api_hash)
             .await
-            .map_err(|e| format!("request_login_code: {e}"))?;
+            .map_err(|e| RunError::from_invocation("request_login_code", e))?;
 
-        let code = prompt_line("Verification code: ")?;
+        let code = prompt_line("Verification code: ").map_err(RunError::normal)?;
         match client.sign_in(&login_token, &code).await {
             Err(SignInError::PasswordRequired(pt)) => {
                 let password = rpassword::prompt_password("2FA password: ")
-                    .map_err(|e| format!("read 2FA password: {e}"))?;
+                    .map_err(|e| RunError::normal(format!("read 2FA password: {e}")))?;
                 client
                     .check_password(pt, &password)
                     .await
-                    .map_err(|e| format!("check_password: {e}"))?;
+                    .map_err(|e| RunError::normal(format!("check_password: {e}")))?;
             }
             Ok(_) => {}
-            Err(e) => return Err(format!("sign_in: {e}")),
+            Err(e) => return Err(RunError::normal(format!("sign_in: {e}"))),
         }
-        println!("authorized — session saved to {}", cfg.session_path);
+        println!(
+            "authorized — encrypted session saved to {}",
+            cfg.session_path
+        );
         Ok(())
     }
     .await;
@@ -273,32 +385,44 @@ async fn do_login(cfg: &BridgeConfig) -> Result<(), String> {
 // --list-channels
 // ---------------------------------------------------------------------------
 
-async fn do_list_channels(cfg: &BridgeConfig) -> Result<(), String> {
-    let secrets = load_secrets(false)?;
-    let session = build_session(cfg)?;
+async fn do_list_channels(cfg: &BridgeConfig) -> Result<(), RunError> {
+    let secrets = load_secrets(false).map_err(RunError::fatal_auth)?;
+    let session = build_session(cfg, secrets.session_key.clone(), false)?;
     let (pool_task, _updates, handle, client) = build_pool(cfg, session, secrets.api_id);
 
     let outcome = async {
         if !client
             .is_authorized()
             .await
-            .map_err(|e| format!("is_authorized: {e}"))?
+            .map_err(|e| RunError::from_invocation("is_authorized", e))?
         {
-            return Err(
-                "session is not authorized — run `tg-mtproto-rss --login` first".to_string(),
-            );
+            return Err(RunError::fatal_auth(
+                "session is not authorized — run `tg-mtproto-rss --login` first",
+            ));
         }
         let mut dialogs = client.iter_dialogs();
-        while let Some(d) = dialogs
-            .next()
-            .await
-            .map_err(|e| format!("iter_dialogs: {e}"))?
-        {
-            let p = d.peer();
-            if p.id().kind() == grammers_session::types::PeerKind::Channel {
-                if let Some(bid) = p.id().bare_id() {
-                    println!("{bid}\t{}", p.name().unwrap_or(""));
+        loop {
+            match dialogs.next().await {
+                Ok(Some(d)) => {
+                    let p = d.peer();
+                    if p.id().kind() == grammers_session::types::PeerKind::Channel {
+                        if let Some(bid) = p.id().bare_id() {
+                            println!("{bid}\t{}", p.name().unwrap_or(""));
+                        }
+                    }
                 }
+                Ok(None) => break,
+                Err(e) => match classify_invocation_error(&e) {
+                    MtprotoErrorKind::FloodWait(secs) => {
+                        let wait = secs + flood_jitter_secs();
+                        tracing::warn!(
+                            wait_secs = wait,
+                            "FLOOD_WAIT during iter_dialogs; sleeping"
+                        );
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                    }
+                    _ => return Err(RunError::from_invocation("iter_dialogs", e)),
+                },
             }
         }
         Ok(())
@@ -319,6 +443,9 @@ fn run_dry_run(cfg: &BridgeConfig) {
     println!("  listen:                 {}", cfg.listen);
     println!("  db_path:                {}", cfg.db_path);
     println!("  session_path:           {}", cfg.session_path);
+    println!("  device_model:           {}", cfg.device_model);
+    println!("  system_version:         {}", cfg.system_version);
+    println!("  app_version:            {}", cfg.app_version);
     println!(
         "  proxy_url:              {}",
         cfg.proxy_url
@@ -334,7 +461,7 @@ fn run_dry_run(cfg: &BridgeConfig) {
     for ch in &cfg.channels {
         println!("    - {} (id={}) {}", ch.slug, ch.channel_id, ch.title);
     }
-    for key in ["TG_API_ID", "TG_API_HASH", "TG_RSS_TOKEN"] {
+    for key in ["TG_API_ID", "TG_API_HASH", "TG_SESSION_KEY", "TG_RSS_TOKEN"] {
         let state = if env_nonempty(key).is_some() {
             "set"
         } else {
@@ -357,9 +484,24 @@ struct AppState {
     metrics: Arc<MetricsRegistry>,
 }
 
-fn tg_web_link(channel_id: i64, msg_id: i64) -> String {
+fn tg_web_link(channel_id: i64, msg_id: i64, username: Option<&str>) -> String {
+    if let Some(u) = username.filter(|u| !u.trim().is_empty()) {
+        return format!("https://t.me/{}/{msg_id}", u.trim());
+    }
     let base = normalize_channel_id(channel_id);
     format!("https://t.me/c/{base}/{msg_id}")
+}
+
+fn media_label(media: &Media) -> &'static str {
+    match media {
+        Media::Photo(_) => "[Photo]",
+        Media::Document(_) => "[Document]",
+        Media::Sticker(_) => "[Sticker]",
+        Media::Contact(_) => "[Contact]",
+        Media::Poll(_) => "[Poll]",
+        Media::WebPage(_) => "[Link preview]",
+        _ => "[Media]",
+    }
 }
 
 fn ingest_message(
@@ -377,56 +519,159 @@ fn ingest_message(
     if !wanted.contains(&cid) {
         return;
     }
-    let body = msg.text().to_string();
-    if body.trim().is_empty() {
+
+    let plain_text = msg.text();
+    let media_tag = msg.media().map(|m| media_label(&m));
+    if plain_text.trim().is_empty() && media_tag.is_none() {
         return;
     }
+
+    let html_body = if plain_text.trim().is_empty() {
+        media_tag.unwrap_or("[Media]").to_string()
+    } else {
+        let formatted = match msg.fmt_entities() {
+            Some(ents) => entities::entities_to_html(plain_text, ents),
+            None => entities::entities_to_html(plain_text, &[]),
+        };
+        match media_tag {
+            Some(tag) if !matches!(msg.media(), Some(Media::WebPage(_))) => {
+                format!("{formatted}<br/>\n{tag}")
+            }
+            _ => formatted,
+        }
+    };
+
+    let title_src = if plain_text.trim().is_empty() {
+        media_tag.unwrap_or("[Media]")
+    } else {
+        plain_text
+    };
+    let username = msg.peer().and_then(|p| p.username());
+
     let post = Post {
         channel_id: cid,
         msg_id: msg.id() as i64,
-        title: store::derive_title(&body),
-        body,
+        grouped_id: msg.grouped_id(),
+        title: store::derive_title(title_src),
+        body: html_body,
         published_at: msg.date().to_string(),
-        link: tg_web_link(cid, msg.id() as i64),
+        link: tg_web_link(cid, msg.id() as i64, username),
     };
     match store
         .lock()
         .expect("store mutex poisoned")
         .insert_post(&post, max_keep)
     {
-        Ok(_) => tracing::debug!(channel_id = cid, msg_id = msg.id(), "stored post"),
+        Ok(_) => tracing::debug!(
+            channel_id = cid,
+            msg_id = msg.id(),
+            grouped_id = ?msg.grouped_id(),
+            "stored post"
+        ),
         Err(e) => tracing::warn!(error = %e, "insert post failed"),
     }
 }
 
-async fn run_daemon(cfg: &BridgeConfig, secrets: &Secrets) -> Result<(), String> {
-    let store = Store::open(cfg.db_path.as_str()).map_err(|e| format!("open store: {e}"))?;
+/// Ensure configured channels exist in the session peer cache so `grammers`
+/// can resolve `getChannelDifference` gaps after downtime. Runs `iter_dialogs()`
+/// at most once per session (`peer_cache_warmed`) so an inaccessible channel ID
+/// never triggers repeated full dialog scans on restart.
+async fn warm_channel_peer_cache(
+    client: &Client,
+    session: &Arc<session::FileSession>,
+    wanted: &HashSet<i64>,
+) -> Result<(), RunError> {
+    if session.is_peer_cache_warmed() {
+        return Ok(());
+    }
+    let mut missing = false;
+    for &cid in wanted {
+        if let Some(pid) = PeerId::channel(cid) {
+            if session.peer(pid).await.ok().flatten().is_none() {
+                missing = true;
+                break;
+            }
+        }
+    }
+    if !missing {
+        let _ = session.mark_peer_cache_warmed();
+        return Ok(());
+    }
+    tracing::info!("warming channel peer cache via one-time iter_dialogs pass");
+    let mut dialogs = client.iter_dialogs();
+    loop {
+        match dialogs.next().await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => match classify_invocation_error(&e) {
+                MtprotoErrorKind::FloodWait(secs) => {
+                    let wait = secs + flood_jitter_secs();
+                    tracing::warn!(wait_secs = wait, "FLOOD_WAIT during peer warmup; sleeping");
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                }
+                _ => return Err(RunError::from_invocation("peer cache warmup", e)),
+            },
+        }
+    }
+    for &cid in wanted {
+        if let Some(pid) = PeerId::channel(cid) {
+            if session.peer(pid).await.ok().flatten().is_none() {
+                tracing::warn!(
+                    channel_id = cid,
+                    "configured channel not found in account dialogs after peer warmup"
+                );
+            }
+        }
+    }
+    if let Err(e) = session.mark_peer_cache_warmed() {
+        tracing::warn!(error = %e, "failed to persist peer_cache_warmed flag");
+    }
+    Ok(())
+}
+
+async fn run_daemon(cfg: &BridgeConfig, secrets: &Secrets) -> Result<(), RunError> {
+    let store = Store::open(cfg.db_path.as_str())
+        .map_err(|e| RunError::normal(format!("open store: {e}")))?;
     let store = Arc::new(Mutex::new(store));
-    let session = build_session(cfg)?;
-    let (pool_task, updates, handle, client) = build_pool(cfg, session, secrets.api_id);
+    let session = build_session(cfg, secrets.session_key.clone(), false)?;
+    let (pool_task, updates, handle, client) =
+        build_pool(cfg, Arc::clone(&session), secrets.api_id);
 
     // Fail-closed: require an already-authorized session.
-    if !client
-        .is_authorized()
-        .await
-        .map_err(|e| format!("is_authorized: {e}"))?
-    {
-        handle.quit();
-        let _ = pool_task.await;
-        return Err("session is not authorized — run `tg-mtproto-rss --login` first".to_string());
+    match client.is_authorized().await {
+        Ok(true) => {}
+        Ok(false) => {
+            handle.quit();
+            let _ = pool_task.await;
+            return Err(RunError::fatal_auth(
+                "session is not authorized — run `tg-mtproto-rss --login` first",
+            ));
+        }
+        Err(e) => {
+            handle.quit();
+            let _ = pool_task.await;
+            return Err(RunError::from_invocation("is_authorized", e));
+        }
     }
-
-    // Passive update stream — zero polling.
-    let mut stream = client
-        .stream_updates(updates, UpdatesConfiguration { catch_up: true })
-        .await
-        .map_err(|e| format!("stream_updates: {e}"))?;
 
     let wanted: HashSet<i64> = cfg
         .channels
         .iter()
         .map(|c| normalize_channel_id(c.channel_id))
         .collect();
+
+    if let Err(e) = warm_channel_peer_cache(&client, &session, &wanted).await {
+        handle.quit();
+        let _ = pool_task.await;
+        return Err(e);
+    }
+
+    // Passive update stream — zero polling.
+    let mut stream = client
+        .stream_updates(updates, UpdatesConfiguration { catch_up: true })
+        .await
+        .map_err(|e| RunError::normal(format!("stream_updates: {e}")))?;
+
     let max_keep = cfg.max_posts_per_channel;
     let store_pump = Arc::clone(&store);
 
@@ -444,28 +689,55 @@ async fn run_daemon(cfg: &BridgeConfig, secrets: &Secrets) -> Result<(), String>
 
     let listener = tokio::net::TcpListener::bind(&cfg.listen)
         .await
-        .map_err(|e| format!("bind {}: {e}", cfg.listen))?;
+        .map_err(|e| RunError::normal(format!("bind {}: {e}", cfg.listen)))?;
     tracing::info!(listen = %cfg.listen, "tg-mtproto-rss listening");
 
-    // Pump: borrow stream mutably; all captures are Unpin so the block is Unpin.
+    // Pump: borrow stream mutably; sync pts state between updates at least every 60s
+    // without cancelling `stream.next()` mid-`getDifference`.
     let pump = async {
+        let mut last_sync = tokio::time::Instant::now();
+
         loop {
             match stream.next().await {
                 Ok(update) => {
-                    if let grammers_client::update::Update::NewMessage(msg) = update {
-                        ingest_message(&store_pump, &wanted, max_keep, &msg);
+                    match update {
+                        grammers_client::update::Update::NewMessage(msg)
+                        | grammers_client::update::Update::MessageEdited(msg) => {
+                            ingest_message(&store_pump, &wanted, max_keep, &msg);
+                        }
+                        _ => {}
+                    }
+                    if last_sync.elapsed() >= STATE_SYNC_INTERVAL {
+                        if let Err(e) = stream.sync_update_state().await {
+                            tracing::warn!(error = %e, "periodic sync_update_state failed");
+                        }
+                        last_sync = tokio::time::Instant::now();
                     }
                 }
-                Err(e) => {
-                    tracing::error!(error = %e, "update stream error, stopping pump");
-                    return Err::<(), String>(format!("update stream error: {e}"));
-                }
+                Err(e) => match classify_invocation_error(&e) {
+                    MtprotoErrorKind::FloodWait(secs) => {
+                        let wait = secs + flood_jitter_secs();
+                        tracing::warn!(
+                            wait_secs = wait,
+                            "FLOOD_WAIT in update stream; honoring wait with jitter"
+                        );
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                    }
+                    MtprotoErrorKind::FatalAuth(name) => {
+                        tracing::error!(error = name, "fatal MTProto auth error; stopping");
+                        return Err::<(), RunError>(RunError::from_invocation("update stream", e));
+                    }
+                    MtprotoErrorKind::Other => {
+                        tracing::error!(error = %e, "update stream error, stopping pump");
+                        return Err::<(), RunError>(RunError::normal(format!(
+                            "update stream error: {e}"
+                        )));
+                    }
+                },
             }
         }
     };
 
-    // Wrap serve/shutdown in blocks so the select! futures are Unpin by
-    // construction (async blocks are Unpin when their captures are).
     let serve = async { axum::serve(listener, build_router(state)).await };
     let shutdown = async {
         #[cfg(unix)]
@@ -489,12 +761,12 @@ async fn run_daemon(cfg: &BridgeConfig, secrets: &Secrets) -> Result<(), String>
         }
     };
 
-    let mut exit_err: Option<String> = None;
+    let mut exit_err: Option<RunError> = None;
     tokio::select! {
         r = serve => {
             if let Err(e) = r {
                 tracing::error!(error = %e, "http server error");
-                exit_err = Some(format!("http server error: {e}"));
+                exit_err = Some(RunError::normal(format!("http server error: {e}")));
             }
         }
         _ = shutdown => {
@@ -628,38 +900,32 @@ async fn main() {
     }
 
     if flags.login {
-        match do_login(&cfg).await {
-            Ok(()) => {}
-            Err(e) => {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            }
+        if let Err(e) = do_login(&cfg).await {
+            eprintln!("error: {}", e.message);
+            std::process::exit(e.exit_code);
         }
         return;
     }
 
     if flags.list_channels {
-        match do_list_channels(&cfg).await {
-            Ok(()) => {}
-            Err(e) => {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            }
+        if let Err(e) = do_list_channels(&cfg).await {
+            eprintln!("error: {}", e.message);
+            std::process::exit(e.exit_code);
         }
         return;
     }
 
-    // Daemon mode: fail-closed on missing secrets.
+    // Daemon mode: fail-closed on missing or invalid secrets (exit 78 / EX_CONFIG).
     let secrets = match load_secrets(true) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
-            std::process::exit(1);
+            std::process::exit(EXIT_FATAL_AUTH);
         }
     };
     if let Err(e) = run_daemon(&cfg, &secrets).await {
-        eprintln!("error: {e}");
-        std::process::exit(1);
+        eprintln!("error: {}", e.message);
+        std::process::exit(e.exit_code);
     }
 }
 
@@ -679,6 +945,7 @@ mod tests {
                 &Post {
                     channel_id: 1234567890,
                     msg_id: 7,
+                    grouped_id: None,
                     title: "Hello".to_string(),
                     body: "Hello <world> & \"friends\"".to_string(),
                     link: "https://t.me/c/1234567890/7".to_string(),
@@ -746,6 +1013,42 @@ mod tests {
             "socks5://***@127.0.0.1:10815"
         );
         assert!(toml::from_str::<BridgeConfig>("api_hash = \"leak\"").is_err());
+    }
+
+    #[test]
+    fn rpc_error_classification_covers_flood_and_fatal_auth() {
+        assert_eq!(
+            classify_rpc_name("FLOOD_WAIT", Some(42)),
+            MtprotoErrorKind::FloodWait(42)
+        );
+        assert_eq!(
+            classify_rpc_name("FLOOD_PREMIUM_WAIT", Some(15)),
+            MtprotoErrorKind::FloodWait(15)
+        );
+        assert_eq!(
+            classify_rpc_name("AUTH_KEY_DUPLICATED", None),
+            MtprotoErrorKind::FatalAuth("AUTH_KEY_DUPLICATED")
+        );
+        assert_eq!(
+            classify_rpc_name("USER_DEACTIVATED_BAN", None),
+            MtprotoErrorKind::FatalAuth("USER_DEACTIVATED_BAN")
+        );
+        assert_eq!(
+            classify_rpc_name("CHANNEL_PRIVATE", None),
+            MtprotoErrorKind::Other
+        );
+    }
+
+    #[test]
+    fn tg_web_link_prefers_public_username_when_available() {
+        assert_eq!(
+            tg_web_link(-1001234567890, 42, Some("mychannel")),
+            "https://t.me/mychannel/42"
+        );
+        assert_eq!(
+            tg_web_link(-1001234567890, 42, None),
+            "https://t.me/c/1234567890/42"
+        );
     }
 
     #[test]
