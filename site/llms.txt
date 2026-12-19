@@ -6,7 +6,7 @@
 - Strictly passive MTProto client; no GetHistory scraping or polling loops.
 - No historical backfill and no media file proxying or downloads.
 - Requires your own Telegram api_id and api_hash; users are responsible for Telegram Terms of Service compliance.
-- Release version `0.2.1`, last updated `2026-12-20`.
+- Release version `0.2.2`, last updated `2026-12-20`.
 
 ## Project pages
 - [tg-mtproto-rss landing (EN)](https://websanya.github.io/tg-mtproto-rss/): Overview, security posture, setup steps, and FAQ

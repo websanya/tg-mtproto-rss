@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.2] - 2026-12-20
+
+### Security
+- Upgraded container build stage to `rust:1.100-trixie` and runtime stage to `gcr.io/distroless/cc-debian13:nonroot` (digest-pinned) to eliminate Debian 12 `libc6` (`CVE-2026-136270`) and `libssl3` (`CVE-2026-84782`) findings caught by the pre-push Trivy gate.
+- Added a CI `docker-verify` job that builds the container image, verifies `USER 65532:65532` and `--version`, and runs Trivy on every push and pull request.
+
 ## [0.2.1] - 2026-12-20
 
 ### Added

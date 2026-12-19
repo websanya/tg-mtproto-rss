@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.10
 
-FROM rust:1.90-bookworm@sha256:3914072ca0c3b8aad871db9169a651ccfce30cf58303e5d6f2db16d1d8a7e58f AS builder
+FROM rust:1.100-trixie@sha256:a3425cc9e3be1e8aca3742fa9d3e149779c8c53f444da067f6747d5d0d6af882 AS builder
 
 ARG GIT_SHA=dev
 ENV GIT_SHA=${GIT_SHA}
@@ -18,7 +18,7 @@ RUN cargo auditable build --release --locked \
     && mkdir -p /data \
     && chown 65532:65532 /data
 
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 
 LABEL org.opencontainers.image.title="tg-mtproto-rss" \
       org.opencontainers.image.description="Passive event-driven Rust MTProto Telegram-to-RSS 2.0 bridge" \

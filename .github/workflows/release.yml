@@ -89,6 +89,7 @@ jobs:
           load: true
           push: false
           tags: tg-mtproto-rss:verify
+          cache-from: type=gha
           build-args: |
             GIT_SHA=${{ github.sha }}
 
@@ -136,6 +137,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           build-args: |
             GIT_SHA=${{ github.sha }}
 

@@ -15,7 +15,7 @@ SITE = ROOT / "site"
 CHANGELOG = ROOT / "CHANGELOG.md"
 
 REPO = "tg-mtproto-rss"
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 RELEASE_DATE = "2026-12-20"
 ORIGIN = "https://websanya.github.io"
 BASE_URL = f"{ORIGIN}/{REPO}/"
