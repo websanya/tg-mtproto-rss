@@ -222,7 +222,7 @@ pub fn xml_escape(s: &str) -> String {
 
 fn rfc2822_from_rfc3339(iso: &str) -> String {
     iso.parse::<Timestamp>()
-        .and_then(|ts| rfc2822::to_string(&ts.to_zoned(TimeZone::UTC)))
+        .and_then(|ts| rfc2822::to_string(&ts.to_zoned_datetime(TimeZone::UTC)))
         .unwrap_or_else(|_| iso.to_string())
 }
 

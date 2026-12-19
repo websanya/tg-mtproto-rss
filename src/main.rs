@@ -868,7 +868,7 @@ fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_handler))
-        .route("/feed/:slug", get(feed_handler))
+        .route("/feed/{slug}", get(feed_handler))
         .with_state(state)
 }
 
