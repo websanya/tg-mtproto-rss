@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1] - 2026-12-20
+
+### Added
+- Multi-stage distroless `Dockerfile` (`gcr.io/distroless/cc-debian12:nonroot`, digest-pinned, non-root `65532:65532`, `cargo-auditable`), hardened `compose.yaml`, and Zero-TOCTOU multi-arch (`linux/amd64`, `linux/arm64`) GHCR release workflow.
+- Native `--version` and `--healthcheck` CLI flags for container health probes without shell or `curl`.
+- Integration guide `docs/integrations/miniflux-freshrss.md`, `SUPPORT.md`, and cross-links to related projects.
+
 ## [0.2.0] - 2026-12-18
 
 ### Security

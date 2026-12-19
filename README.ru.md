@@ -47,6 +47,21 @@ sudo systemd-run --pty --uid=tg-mtproto-rss --gid=tg-mtproto-rss \
 gh attestation verify tg-mtproto-rss-x86_64-unknown-linux-gnu --repo websanya/tg-mtproto-rss
 ```
 
+## Docker Compose (рекомендуемый способ для self-hosting)
+
+На каждый релизный тег в GHCR публикуются multi-arch образы (`linux/amd64`, `linux/arm64`, non-root `distroless`, `ghcr.io/websanya/tg-mtproto-rss`). Полный рецепт `.env`, одноразового `--login` и подключения Miniflux / FreshRSS лежит в [docs/integrations/miniflux-freshrss.md](docs/integrations/miniflux-freshrss.md).
+
+```bash
+docker compose run --rm -it tg-mtproto-rss --config /etc/tg-mtproto-rss/config.toml --login
+docker compose up -d
+```
+
+## Другие проекты автора
+
+- [tonearm](https://websanya.github.io/tonearm/ru/): headless-демон Apple Music на Rust (HTTP/MP3, REST/SSE, MCP, voice-webhook)
+- [station-suite](https://websanya.github.io/station-suite/ru/): аппаратный LED-демон, телеметрия и MCP-сервер для рутованных умных колонок
+- [Все проекты websanya](https://websanya.github.io/ru/)
+
 ## Лицензия
 
 Двойная лицензия [MIT](LICENSE-MIT) или [Apache-2.0](LICENSE-APACHE) на ваш выбор.

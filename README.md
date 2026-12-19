@@ -47,6 +47,21 @@ Put the returned channel IDs into `config/tg-mtproto-rss.example.toml` (copied t
 gh attestation verify tg-mtproto-rss-x86_64-unknown-linux-gnu --repo websanya/tg-mtproto-rss
 ```
 
+## Docker Compose (recommended for self-hosting)
+
+Multi-arch images (`linux/amd64`, `linux/arm64`, non-root `distroless`) are published to GHCR on each release tag (`ghcr.io/websanya/tg-mtproto-rss`). See [docs/integrations/miniflux-freshrss.md](docs/integrations/miniflux-freshrss.md) for the complete `.env`, interactive `--login`, and Miniflux / FreshRSS setup.
+
+```bash
+docker compose run --rm -it tg-mtproto-rss --config /etc/tg-mtproto-rss/config.toml --login
+docker compose up -d
+```
+
+## Other projects
+
+- [tonearm](https://websanya.github.io/tonearm/): headless Apple Music daemon in Rust (HTTP/MP3, REST/SSE, MCP, voice webhook)
+- [station-suite](https://websanya.github.io/station-suite/): hardware LED/telemetry daemon and MCP server for rooted smart speakers
+- [All projects by websanya](https://websanya.github.io/)
+
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.

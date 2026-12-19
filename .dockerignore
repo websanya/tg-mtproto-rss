@@ -1,0 +1,10 @@
+target/
+.git/
+.github/
+site/
+scripts/
+*.db
+*.db-wal
+*.db-shm
+session.json*
+.env

@@ -1,0 +1,38 @@
+services:
+  tg-mtproto-rss:
+    image: ghcr.io/websanya/tg-mtproto-rss:latest
+    # To build locally instead of pulling from GHCR, uncomment:
+    # build: .
+    container_name: tg-mtproto-rss
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev,size=16m
+    ports:
+      # Bind strictly to loopback on the host. Never expose private channel feeds publicly.
+      - "127.0.0.1:18106:18106"
+    environment:
+      TG_API_ID: "${TG_API_ID:?set TG_API_ID in .env}"
+      TG_API_HASH: "${TG_API_HASH:?set TG_API_HASH in .env}"
+      TG_SESSION_KEY: "${TG_SESSION_KEY:?set 64-hex-char TG_SESSION_KEY in .env}"
+      TG_RSS_TOKEN: "${TG_RSS_TOKEN:?set TG_RSS_TOKEN in .env}"
+      RUST_LOG: "info"
+    volumes:
+      - ./config/config.toml:/etc/tg-mtproto-rss/config.toml:ro
+      # Mount the full directory (not a bare .db file) so SQLite WAL/SHM and session.json.lock persist safely.
+      - tg-mtproto-rss-data:/var/lib/tg-mtproto-rss
+    mem_limit: "256m"
+    pids_limit: 128
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  tg-mtproto-rss-data:

@@ -231,6 +231,8 @@ struct CliFlags {
     dry_run: bool,
     login: bool,
     list_channels: bool,
+    version: bool,
+    healthcheck: bool,
 }
 
 fn parse_args(argv: &[String]) -> CliFlags {
@@ -239,6 +241,8 @@ fn parse_args(argv: &[String]) -> CliFlags {
         dry_run: false,
         login: false,
         list_channels: false,
+        version: false,
+        healthcheck: false,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -263,6 +267,14 @@ fn parse_args(argv: &[String]) -> CliFlags {
                 flags.list_channels = true;
                 i += 1;
             }
+            "--version" | "-V" => {
+                flags.version = true;
+                i += 1;
+            }
+            "--healthcheck" => {
+                flags.healthcheck = true;
+                i += 1;
+            }
             other => {
                 eprintln!("unknown argument: {other}");
                 std::process::exit(2);
@@ -270,6 +282,32 @@ fn parse_args(argv: &[String]) -> CliFlags {
         }
     }
     flags
+}
+
+fn run_healthcheck(listen: &str) -> bool {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let port = listen
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(18106);
+    let addr = format!("127.0.0.1:{port}");
+    let Ok(mut stream) = TcpStream::connect(&addr) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
 // ---------------------------------------------------------------------------
@@ -881,6 +919,28 @@ async fn main() {
     // nosemgrep: rust.lang.security.args.args -- CLI flag parsing only, argv[0] is skipped
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let flags = parse_args(&argv);
+
+    if flags.version {
+        println!(
+            "tg-mtproto-rss {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("GIT_SHA").unwrap_or("dev")
+        );
+        return;
+    }
+
+    if flags.healthcheck {
+        let listen = flags
+            .config
+            .as_deref()
+            .and_then(|p| load_config(p).ok())
+            .map(|c| c.listen)
+            .unwrap_or_else(|| "127.0.0.1:18106".to_string());
+        if run_healthcheck(&listen) {
+            return;
+        }
+        std::process::exit(1);
+    }
 
     let config_path = flags
         .config
