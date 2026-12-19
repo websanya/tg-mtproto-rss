@@ -20,7 +20,7 @@ toml = "0.8"
 axum = "0.7"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "io-std", "sync"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
-jiff = { version = "0.2", default-features = false, features = ["std"] }
+jiff = { version = "1.0", default-features = false, features = ["std"] }
 grammers-client = { version = "0.12", default-features = false }
 grammers-mtsender = { version = "0.12", features = ["proxy"] }
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
