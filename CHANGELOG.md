@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- One-time bounded cold-start seed (`cold_start_seed_limit`, default `15`): channels whose ring buffer is still empty at first start get their latest posts seeded once, so a fresh feed is not empty; after the seed the daemon stays strictly passive on `stream_updates` (no history polling).
+- `skip_media_only` (default `true`): media-only posts without text are skipped from the feed; set it to `false` to keep `[Photo]`/`[Document]` placeholder entries.
+- `strip_trailing_promo`: trims trailing promotional lines and channel caption footers from post text before rendering.
+- `/readyz` readiness probe next to `/healthz`, plus two scalar metrics: `mtproto_seeded_posts_total` (posts written by the cold-start seed) and `mtproto_ingested_posts_total` (posts ingested from the live update stream).
+- Deploy workflow aligned with the `tonearm` standard: strict single-entry `SHA256SUMS` verification, SLSA provenance pinned to the repository, tag ref, and the `release.yml` signer workflow, upload to `$HOME/tg-mtproto-rss.upload` (no `/tmp`), atomic zero-wildcard sudoers staging, baseline-aware `/readyz` health polling, and `systemctl show`-only rollback diagnostics.
+
+### Fixed
+- Deploy health-check default corrected from the stale port `18140` to `18106` (`HEALTH_BASE_URL`, default `http://127.0.0.1:18106`).
+
 ## [0.2.2] - 2026-12-20
 
 ### Security
