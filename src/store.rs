@@ -122,6 +122,18 @@ impl Store {
         Ok(())
     }
 
+    /// Number of raw rows stored for one channel. Used to gate the cold-start seed:
+    /// history is fetched only while the count is zero.
+    pub fn count_posts(&self, channel_id: i64) -> Result<usize, rusqlite::Error> {
+        // COUNT(*) is always non-negative, so the i64 -> usize cast is safe.
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM posts WHERE channel_id = ?1",
+            [channel_id],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
     /// Return up to `limit` logical posts (newest first), merging album items that share
     /// `(channel_id, grouped_id)` on read under the earliest `msg_id` so `<guid>` stays stable.
     pub fn list_posts(&self, channel_id: i64, limit: i64) -> Result<Vec<Post>, rusqlite::Error> {
@@ -196,6 +208,146 @@ pub fn derive_title(body: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or("");
     first.chars().take(MAX_TITLE_CHARS).collect()
+}
+
+/// Trailing service lines that may be cut off the very end of a post without
+/// touching the news body: subscribe words, bare invite links, or the channel
+/// title itself.
+const SUBSCRIBE_WORDS: &[&str] = &["подписаться", "подпишись", "подписка"];
+
+/// True when the string contains only separator noise (colon, arrow, emoji,
+/// punctuation, spaces): no letters and no digits.
+fn is_noise_only(s: &str) -> bool {
+    s.chars().all(|c| !c.is_alphanumeric())
+}
+
+/// True when `s` (lowercased, trimmed) is a bare t.me invite link:
+/// `t.me/+...`, `http://t.me/+...` or `https://t.me/+...`.
+fn is_invite_link(s: &str) -> bool {
+    let rest = if let Some(r) = s.strip_prefix("https://t.me/") {
+        r
+    } else if let Some(r) = s.strip_prefix("http://t.me/") {
+        r
+    } else if let Some(r) = s.strip_prefix("t.me/") {
+        r
+    } else {
+        return false;
+    };
+    rest.starts_with('+')
+}
+
+/// True when the text following a subscribe word contains only allowed
+/// separators (colon, arrow, emoji, spaces) and at most one t.me invite link
+/// (optionally with an `https://` / `http://` scheme) that runs to the end of
+/// the line.
+fn suffix_allowed(after: &str) -> bool {
+    let s = after.trim();
+    if s.is_empty() {
+        return true;
+    }
+    if let Some(idx) = s.find("t.me/+") {
+        let before = s[..idx].trim();
+        if !before.is_empty() {
+            // Optional scheme glued in front of the link.
+            let before = before
+                .strip_suffix("https://")
+                .or_else(|| before.strip_suffix("http://"))
+                .unwrap_or(before);
+            let before = before.trim();
+            if !before.is_empty() && !is_noise_only(before) {
+                return false;
+            }
+        }
+        // The invite link must run to the end of the line (no trailing text).
+        let link = &s[idx..];
+        return !link.contains(' ') && !link.contains('\t');
+    }
+    is_noise_only(s)
+}
+
+/// True when a single (trimmed) line is a trailing service line: blank, the
+/// channel title, a bare invite link, or a subscribe word with only allowed
+/// separators after it.
+fn is_service_line(line: &str, title_lc: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    if !title_lc.is_empty() && lower == title_lc {
+        return true;
+    }
+    if is_invite_link(&lower) {
+        return true;
+    }
+    SUBSCRIBE_WORDS.iter().any(|word| {
+        lower
+            .strip_prefix(word)
+            .map(suffix_allowed)
+            .unwrap_or(false)
+    })
+}
+
+/// Strip trailing empty/service lines from the very end of a post: blank
+/// lines and lines that are only a subscribe call ("подписаться" and friends),
+/// a bare t.me invite link, or the channel title. The news body and links
+/// inside it are never touched, and `\r\n` bytes in the kept prefix stay intact
+/// so UTF-16 entity offsets remain exact. When everything was a service line
+/// the result is empty (the caller then treats the message as empty).
+pub fn strip_trailing_promo(text: &str, channel_title: &str) -> String {
+    let title_lc = channel_title.trim().to_lowercase();
+    let mut end = text.len();
+    while end > 0 {
+        let prefix = &text[..end];
+        let (line_start, line) = match prefix.rfind('\n') {
+            Some(nl) => (nl + 1, &prefix[nl + 1..]),
+            None => (0, prefix),
+        };
+        if is_service_line(line.trim_end_matches('\r'), &title_lc) {
+            if line_start == 0 {
+                return String::new();
+            }
+            // Drop the trailing '\n' (and preceding '\r' if CRLF).
+            end = line_start - 1;
+            if end > 0 && text.as_bytes()[end - 1] == b'\r' {
+                end -= 1;
+            }
+        } else {
+            break;
+        }
+    }
+    text[..end].to_string()
+}
+
+/// Outcome of the post text hygiene policy for one message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextPlan {
+    /// Keep the post; this text is the source for title and body.
+    Keep(String),
+    /// Media-only message without caption: kept only when `skip_media_only`
+    /// is disabled (rendered as a bare media placeholder).
+    MediaStub,
+    /// Nothing to store.
+    Drop,
+}
+
+/// Pure post text filter: strips trailing promo lines via `strip_trailing_promo`
+/// and applies the `skip_media_only` policy. `has_media` tells whether the
+/// message carries a media attachment.
+pub fn plan_message_text(
+    raw_text: &str,
+    channel_title: &str,
+    has_media: bool,
+    skip_media_only: bool,
+) -> TextPlan {
+    let stripped = strip_trailing_promo(raw_text, channel_title);
+    if !stripped.trim().is_empty() {
+        return TextPlan::Keep(stripped);
+    }
+    if has_media && !skip_media_only {
+        return TextPlan::MediaStub;
+    }
+    TextPlan::Drop
 }
 
 /// Escape XML special chars; strip ASCII control chars except `\n`, `\r`, `\t`.
@@ -351,6 +503,112 @@ mod tests {
         assert!(posts[0].body.contains("Updated caption"));
         assert!(posts[0].body.contains("[Photo]"));
         assert!(!posts[0].body.contains("Album caption"));
+    }
+
+    #[test]
+    fn count_posts_counts_rows_per_channel() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.count_posts(5).unwrap(), 0);
+        store.insert_post(&sample(5, 1, "a"), 50).unwrap();
+        store.insert_post(&sample(5, 2, "b"), 50).unwrap();
+        store.insert_post(&sample(6, 1, "c"), 50).unwrap();
+        assert_eq!(store.count_posts(5).unwrap(), 2);
+        assert_eq!(store.count_posts(6).unwrap(), 1);
+        assert_eq!(store.count_posts(7).unwrap(), 0);
+    }
+
+    #[test]
+    fn strip_trailing_promo_removes_subscribe_word_tails() {
+        assert_eq!(
+            strip_trailing_promo("Новость дня\n\nПодписаться", "Мой канал"),
+            "Новость дня"
+        );
+        assert_eq!(strip_trailing_promo("X\nПОДПИСАТЬСЯ:", "Канал"), "X");
+        assert_eq!(strip_trailing_promo("X\nподпишись 👉", "Канал"), "X");
+        assert_eq!(strip_trailing_promo("X\nподписка -> t.me/+z", "Канал"), "X");
+        assert_eq!(
+            strip_trailing_promo("X\nПодписаться: https://t.me/+abc", "Канал"),
+            "X"
+        );
+    }
+
+    #[test]
+    fn strip_trailing_promo_removes_invite_link_and_title_tails() {
+        assert_eq!(
+            strip_trailing_promo("Новость\nhttps://t.me/+abc", "Канал"),
+            "Новость"
+        );
+        assert_eq!(
+            strip_trailing_promo("Новость\nt.me/+abc", "Канал"),
+            "Новость"
+        );
+        assert_eq!(
+            strip_trailing_promo("Тело поста\nМой Канал", "мой канал"),
+            "Тело поста"
+        );
+    }
+
+    #[test]
+    fn strip_trailing_promo_keeps_body_and_inner_links() {
+        let text = "Текст новости https://example.com/news\nВторая строка со ссылкой t.me/plus\nПодписаться";
+        assert_eq!(
+            strip_trailing_promo(text, "Канал"),
+            "Текст новости https://example.com/news\nВторая строка со ссылкой t.me/plus"
+        );
+    }
+
+    #[test]
+    fn strip_trailing_promo_full_strip_gives_empty() {
+        assert_eq!(strip_trailing_promo("Подписаться", "Канал"), "");
+        assert_eq!(strip_trailing_promo("\n\n  \n", "Канал"), "");
+        assert_eq!(strip_trailing_promo("", "Канал"), "");
+    }
+
+    #[test]
+    fn strip_trailing_promo_preserves_crlf_prefix() {
+        let raw = "Первая строка\r\nВторая строка\r\nПодписаться\r\n";
+        assert_eq!(
+            strip_trailing_promo(raw, "Канал"),
+            "Первая строка\r\nВторая строка"
+        );
+    }
+
+    #[test]
+    fn strip_trailing_promo_does_not_eat_promo_like_words_in_body() {
+        // A middle line that merely contains a subscribe word is kept.
+        let text = "Кто хочет подпишись там\nНовость\nПодписаться";
+        assert_eq!(
+            strip_trailing_promo(text, "Канал"),
+            "Кто хочет подпишись там\nНовость"
+        );
+    }
+
+    #[test]
+    fn plan_message_text_applies_skip_media_only() {
+        // Text survives the promo strip -> Keep.
+        assert_eq!(
+            plan_message_text("Новость\nПодписаться", "Канал", false, true),
+            TextPlan::Keep("Новость".to_string())
+        );
+        // Media-only stub is dropped when skip_media_only is on...
+        assert_eq!(plan_message_text("", "Канал", true, true), TextPlan::Drop);
+        // ...and kept (as a bare stub) when it is off.
+        assert_eq!(
+            plan_message_text("", "Канал", true, false),
+            TextPlan::MediaStub
+        );
+        // No text and no media -> always Drop.
+        assert_eq!(plan_message_text("", "Канал", false, true), TextPlan::Drop);
+        assert_eq!(plan_message_text("", "Канал", false, false), TextPlan::Drop);
+        // Promo-only text with media: Drop with skip on, MediaStub with skip off.
+        assert_eq!(
+            plan_message_text("Подписаться", "Канал", true, true),
+            TextPlan::Drop
+        );
+        assert_eq!(
+            plan_message_text("Подписаться", "Канал", true, false),
+            TextPlan::MediaStub
+        );
     }
 
     #[test]

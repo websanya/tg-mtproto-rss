@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! tg-mtproto-rss — MTProto bridge that turns Telegram channel updates into RSS feeds.
+//! tg-mtproto-rss - MTProto bridge that turns Telegram channel updates into RSS feeds.
 //! Passive update stream only (zero polling); secrets come exclusively from env vars.
 
 mod entities;
@@ -8,8 +8,9 @@ mod session;
 mod store;
 mod telemetry;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ use grammers_client::{Client, SignInError};
 use grammers_mtsender::{
     ConnectionParams, InvocationError, SenderPool, SenderPoolFatHandle, UpdatesConfiguration,
 };
-use grammers_session::types::PeerId;
+use grammers_session::types::{PeerId, PeerRef};
 use grammers_session::updates::UpdatesLike;
 use grammers_session::Session;
 use telemetry::MetricsRegistry;
@@ -58,6 +59,10 @@ pub struct BridgeConfig {
     pub system_version: String,
     pub app_version: String,
     pub max_posts_per_channel: usize,
+    /// One-shot history seed for empty channels; 0 disables seeding entirely.
+    pub cold_start_seed_limit: usize,
+    /// Drop media-only messages that have no text caption.
+    pub skip_media_only: bool,
     pub channels: Vec<ChannelConfig>,
 }
 
@@ -72,6 +77,8 @@ impl Default for BridgeConfig {
             system_version: "Linux 6.12".to_string(),
             app_version: concat!("tg-mtproto-rss ", env!("CARGO_PKG_VERSION")).to_string(),
             max_posts_per_channel: 50,
+            cold_start_seed_limit: 15,
+            skip_media_only: true,
             channels: Vec::new(),
         }
     }
@@ -178,7 +185,7 @@ impl RunError {
     fn from_invocation(ctx: &str, err: InvocationError) -> Self {
         match classify_invocation_error(&err) {
             MtprotoErrorKind::FatalAuth(name) => Self::fatal_auth(format!(
-                "{ctx}: fatal Telegram session error ({name}); stopping without retry — resolve cause and re-run --login"
+                "{ctx}: fatal Telegram session error ({name}); stopping without retry - resolve cause and re-run --login"
             )),
             _ => Self::normal(format!("{ctx}: {err}")),
         }
@@ -379,7 +386,7 @@ async fn do_login(cfg: &BridgeConfig) -> Result<(), RunError> {
             .await
             .map_err(|e| RunError::from_invocation("is_authorized", e))?
         {
-            println!("already authorized — session is valid");
+            println!("already authorized - session is valid");
             return Ok(());
         }
 
@@ -407,7 +414,7 @@ async fn do_login(cfg: &BridgeConfig) -> Result<(), RunError> {
             Err(e) => return Err(RunError::normal(format!("sign_in: {e}"))),
         }
         println!(
-            "authorized — encrypted session saved to {}",
+            "authorized - encrypted session saved to {}",
             cfg.session_path
         );
         Ok(())
@@ -435,7 +442,7 @@ async fn do_list_channels(cfg: &BridgeConfig) -> Result<(), RunError> {
             .map_err(|e| RunError::from_invocation("is_authorized", e))?
         {
             return Err(RunError::fatal_auth(
-                "session is not authorized — run `tg-mtproto-rss --login` first",
+                "session is not authorized - run `tg-mtproto-rss --login` first",
             ));
         }
         let mut dialogs = client.iter_dialogs();
@@ -492,6 +499,8 @@ fn run_dry_run(cfg: &BridgeConfig) {
             .unwrap_or_else(|| "(none)".to_string())
     );
     println!("  max_posts_per_channel:  {}", cfg.max_posts_per_channel);
+    println!("  cold_start_seed_limit:  {}", cfg.cold_start_seed_limit);
+    println!("  skip_media_only:        {}", cfg.skip_media_only);
     println!("  channels:");
     if cfg.channels.is_empty() {
         println!("    (none configured)");
@@ -520,6 +529,8 @@ struct AppState {
     channels: Arc<Vec<ChannelConfig>>,
     max_posts: usize,
     metrics: Arc<MetricsRegistry>,
+    /// Flipped to true right before the HTTP server starts serving; gates /readyz.
+    ready: Arc<AtomicBool>,
 }
 
 fn tg_web_link(channel_id: i64, msg_id: i64, username: Option<&str>) -> String {
@@ -542,34 +553,45 @@ fn media_label(media: &Media) -> &'static str {
     }
 }
 
+/// Ingest one channel message through the shared hygiene pipeline (trailing
+/// promo strip, `skip_media_only` policy). Returns true when the post was
+/// successfully inserted or updated in the store.
 fn ingest_message(
     store: &Arc<Mutex<Store>>,
     wanted: &HashSet<i64>,
+    titles: &HashMap<i64, String>,
     max_keep: usize,
+    skip_media_only: bool,
     msg: &Message,
-) {
+) -> bool {
     if msg.peer_id().kind() != grammers_session::types::PeerKind::Channel {
-        return;
+        return false;
     }
     let Some(cid) = msg.peer_id().bare_id() else {
-        return;
+        return false;
     };
     if !wanted.contains(&cid) {
-        return;
+        return false;
     }
 
-    let plain_text = msg.text();
+    let channel_title = titles.get(&cid).map(String::as_str).unwrap_or("");
     let media_tag = msg.media().map(|m| media_label(&m));
-    if plain_text.trim().is_empty() && media_tag.is_none() {
-        return;
-    }
+    let plain_text = match store::plan_message_text(
+        msg.text(),
+        channel_title,
+        media_tag.is_some(),
+        skip_media_only,
+    ) {
+        store::TextPlan::Drop => return false,
+        store::TextPlan::MediaStub => String::new(),
+        store::TextPlan::Keep(text) => text,
+    };
+    let has_text = !plain_text.trim().is_empty();
 
-    let html_body = if plain_text.trim().is_empty() {
-        media_tag.unwrap_or("[Media]").to_string()
-    } else {
+    let html_body = if has_text {
         let formatted = match msg.fmt_entities() {
-            Some(ents) => entities::entities_to_html(plain_text, ents),
-            None => entities::entities_to_html(plain_text, &[]),
+            Some(ents) => entities::entities_to_html(&plain_text, ents),
+            None => entities::entities_to_html(&plain_text, &[]),
         };
         match media_tag {
             Some(tag) if !matches!(msg.media(), Some(Media::WebPage(_))) => {
@@ -577,12 +599,14 @@ fn ingest_message(
             }
             _ => formatted,
         }
+    } else {
+        media_tag.unwrap_or("[Media]").to_string()
     };
 
-    let title_src = if plain_text.trim().is_empty() {
-        media_tag.unwrap_or("[Media]")
+    let title_src: &str = if has_text {
+        plain_text.as_str()
     } else {
-        plain_text
+        media_tag.unwrap_or("[Media]")
     };
     let username = msg.peer().and_then(|p| p.username());
 
@@ -600,13 +624,19 @@ fn ingest_message(
         .expect("store mutex poisoned")
         .insert_post(&post, max_keep)
     {
-        Ok(_) => tracing::debug!(
-            channel_id = cid,
-            msg_id = msg.id(),
-            grouped_id = ?msg.grouped_id(),
-            "stored post"
-        ),
-        Err(e) => tracing::warn!(error = %e, "insert post failed"),
+        Ok(_) => {
+            tracing::debug!(
+                channel_id = cid,
+                msg_id = msg.id(),
+                grouped_id = ?msg.grouped_id(),
+                "stored post"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "insert post failed");
+            false
+        }
     }
 }
 
@@ -667,6 +697,140 @@ async fn warm_channel_peer_cache(
     Ok(())
 }
 
+/// Jittered pause (300..=900 ms) taken between cold-start seeds of different
+/// empty channels.
+fn seed_pause_ms() -> u64 {
+    let mut b = [0u8; 2];
+    let _ = getrandom::fill(&mut b);
+    let r = (u64::from(b[0]) << 8) | u64::from(b[1]);
+    300 + r % 601
+}
+
+/// One-shot cold-start seed for empty channels. For every configured channel
+/// that has zero rows in the store, fetch at most `cold_start_seed_limit`
+/// recent messages and ingest them through the shared `ingest_message` path.
+/// Channels that already have >= 1 stored post are never re-fetched. A peer
+/// missing from the session cache is skipped with a warning (no full
+/// `iter_dialogs` pass). FLOOD_WAIT / FLOOD_PREMIUM_WAIT are honored with
+/// jitter; fatal auth errors abort the run with exit code 78.
+async fn cold_start_seed(
+    client: &Client,
+    session: &Arc<session::FileSession>,
+    store: &Arc<Mutex<Store>>,
+    cfg: &BridgeConfig,
+    wanted: &HashSet<i64>,
+    titles: &HashMap<i64, String>,
+    metrics: &MetricsRegistry,
+) -> Result<(), RunError> {
+    let limit = cfg.cold_start_seed_limit;
+    if limit == 0 {
+        return Ok(());
+    }
+    let max_keep = cfg.max_posts_per_channel;
+    let mut seeded_channels = 0usize;
+
+    for ch in &cfg.channels {
+        let norm_id = normalize_channel_id(ch.channel_id);
+        let existing = match store
+            .lock()
+            .expect("store mutex poisoned")
+            .count_posts(norm_id)
+        {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(
+                    channel_id = norm_id,
+                    error = %e,
+                    "count_posts failed; skipping cold-start seed for channel"
+                );
+                continue;
+            }
+        };
+        if existing > 0 {
+            // History for this channel is already in the store: never fetch it.
+            continue;
+        }
+
+        let Some(pid) = PeerId::channel(norm_id) else {
+            tracing::warn!(
+                channel_id = norm_id,
+                "cannot build channel PeerId; skipping cold-start seed"
+            );
+            continue;
+        };
+        let peer = match session.peer(pid).await.ok().flatten() {
+            Some(p) => p,
+            None => {
+                tracing::warn!(
+                    channel_id = norm_id,
+                    "peer not found in session cache; skipping cold-start seed"
+                );
+                continue;
+            }
+        };
+
+        // Pause between two different empty channels.
+        if seeded_channels > 0 {
+            let pause_ms = seed_pause_ms();
+            tracing::debug!(pause_ms, "cold-start seed pause between empty channels");
+            tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+        }
+        seeded_channels += 1;
+
+        let Some(auth) = peer.auth() else {
+            tracing::warn!(
+                channel_id = norm_id,
+                "peer auth hash missing in session cache; skipping cold-start seed"
+            );
+            continue;
+        };
+        let peer_ref = PeerRef {
+            id: peer.id(),
+            auth,
+        };
+
+        let mut messages = client.iter_messages(peer_ref).limit(limit);
+        loop {
+            match messages.next().await {
+                Ok(Some(msg)) => {
+                    if ingest_message(store, wanted, titles, max_keep, cfg.skip_media_only, &msg) {
+                        metrics.inc_seeded();
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => match classify_invocation_error(&e) {
+                    MtprotoErrorKind::FloodWait(secs) => {
+                        let wait = secs + flood_jitter_secs();
+                        tracing::warn!(
+                            channel_id = norm_id,
+                            wait_secs = wait,
+                            "FLOOD_WAIT during cold-start seed; sleeping"
+                        );
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                    }
+                    MtprotoErrorKind::FatalAuth(name) => {
+                        tracing::error!(
+                            channel_id = norm_id,
+                            error = name,
+                            "fatal MTProto auth error during cold-start seed; stopping"
+                        );
+                        return Err(RunError::from_invocation("cold-start seed", e));
+                    }
+                    MtprotoErrorKind::Other => {
+                        tracing::warn!(
+                            channel_id = norm_id,
+                            error = %e,
+                            "iter_messages error; skipping the rest of this channel"
+                        );
+                        break;
+                    }
+                },
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_daemon(cfg: &BridgeConfig, secrets: &Secrets) -> Result<(), RunError> {
     let store = Store::open(cfg.db_path.as_str())
         .map_err(|e| RunError::normal(format!("open store: {e}")))?;
@@ -682,7 +846,7 @@ async fn run_daemon(cfg: &BridgeConfig, secrets: &Secrets) -> Result<(), RunErro
             handle.quit();
             let _ = pool_task.await;
             return Err(RunError::fatal_auth(
-                "session is not authorized — run `tg-mtproto-rss --login` first",
+                "session is not authorized - run `tg-mtproto-rss --login` first",
             ));
         }
         Err(e) => {
@@ -697,6 +861,11 @@ async fn run_daemon(cfg: &BridgeConfig, secrets: &Secrets) -> Result<(), RunErro
         .iter()
         .map(|c| normalize_channel_id(c.channel_id))
         .collect();
+    let titles: HashMap<i64, String> = cfg
+        .channels
+        .iter()
+        .map(|c| (normalize_channel_id(c.channel_id), c.title.clone()))
+        .collect();
 
     if let Err(e) = warm_channel_peer_cache(&client, &session, &wanted).await {
         handle.quit();
@@ -704,25 +873,40 @@ async fn run_daemon(cfg: &BridgeConfig, secrets: &Secrets) -> Result<(), RunErro
         return Err(e);
     }
 
-    // Passive update stream — zero polling.
+    // Passive update stream - zero polling.
     let mut stream = client
         .stream_updates(updates, UpdatesConfiguration { catch_up: true })
         .await
         .map_err(|e| RunError::normal(format!("stream_updates: {e}")))?;
 
+    let metrics = MetricsRegistry::new(
+        "tg-mtproto-rss",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("GIT_SHA").unwrap_or("dev"),
+    );
+
+    // One-shot cold-start seed for empty channels, before the pump loop.
+    if let Err(e) =
+        cold_start_seed(&client, &session, &store, cfg, &wanted, &titles, &metrics).await
+    {
+        handle.quit();
+        let _ = pool_task.await;
+        return Err(e);
+    }
+
     let max_keep = cfg.max_posts_per_channel;
+    let skip_media_only = cfg.skip_media_only;
     let store_pump = Arc::clone(&store);
+    let metrics_pump = Arc::clone(&metrics);
+    let ready = Arc::new(AtomicBool::new(false));
 
     let state = AppState {
         token: secrets.token.clone(),
         store: Arc::clone(&store),
         channels: Arc::new(cfg.channels.clone()),
         max_posts: max_keep,
-        metrics: MetricsRegistry::new(
-            "tg-mtproto-rss",
-            env!("CARGO_PKG_VERSION"),
-            option_env!("GIT_SHA").unwrap_or("dev"),
-        ),
+        metrics,
+        ready: Arc::clone(&ready),
     };
 
     let listener = tokio::net::TcpListener::bind(&cfg.listen)
@@ -740,8 +924,17 @@ async fn run_daemon(cfg: &BridgeConfig, secrets: &Secrets) -> Result<(), RunErro
                 Ok(update) => {
                     match update {
                         grammers_client::update::Update::NewMessage(msg)
-                        | grammers_client::update::Update::MessageEdited(msg) => {
-                            ingest_message(&store_pump, &wanted, max_keep, &msg);
+                        | grammers_client::update::Update::MessageEdited(msg)
+                            if ingest_message(
+                                &store_pump,
+                                &wanted,
+                                &titles,
+                                max_keep,
+                                skip_media_only,
+                                &msg,
+                            ) =>
+                        {
+                            metrics_pump.inc_ingested();
                         }
                         _ => {}
                     }
@@ -775,6 +968,10 @@ async fn run_daemon(cfg: &BridgeConfig, secrets: &Secrets) -> Result<(), RunErro
             }
         }
     };
+
+    // Readiness: MTProto auth, peer cache warmup, cold-start seed and the
+    // update stream are all up; flip /readyz right before serving.
+    ready.store(true, Ordering::Relaxed);
 
     let serve = async { axum::serve(listener, build_router(state)).await };
     let shutdown = async {
@@ -859,6 +1056,17 @@ async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
 }
 
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    if state.ready.load(Ordering::Relaxed) {
+        (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "starting" })),
+        )
+    }
+}
+
 async fn metrics_handler(State(state): State<AppState>) -> Response {
     let body = state.metrics.render_prometheus();
     let mut resp = (StatusCode::OK, body).into_response();
@@ -905,6 +1113,7 @@ async fn feed_handler(
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/metrics", get(metrics_handler))
         .route("/feed/{slug}", get(feed_handler))
         .with_state(state)
@@ -1024,6 +1233,7 @@ mod tests {
             }]),
             max_posts: 50,
             metrics: MetricsRegistry::new("tg-mtproto-rss", env!("CARGO_PKG_VERSION"), "test"),
+            ready: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1061,6 +1271,24 @@ mod tests {
             .expect("numeric status")
     }
 
+    async fn http_status_and_body(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+        let mut sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes()).await.expect("write");
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.expect("read");
+        let raw = String::from_utf8_lossy(&buf).into_owned();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .expect("status line")
+            .parse::<u16>()
+            .expect("numeric status");
+        (status, body.to_string())
+    }
+
     #[test]
     fn default_listen_is_loopback() {
         let cfg = BridgeConfig::default();
@@ -1073,6 +1301,26 @@ mod tests {
             "socks5://***@127.0.0.1:10815"
         );
         assert!(toml::from_str::<BridgeConfig>("api_hash = \"leak\"").is_err());
+    }
+
+    #[test]
+    fn cold_start_config_defaults() {
+        let cfg: BridgeConfig = toml::from_str("").expect("all defaults");
+        assert_eq!(cfg.cold_start_seed_limit, 15);
+        assert!(cfg.skip_media_only);
+        let cfg: BridgeConfig =
+            toml::from_str("cold_start_seed_limit = 0\nskip_media_only = false\n")
+                .expect("override");
+        assert_eq!(cfg.cold_start_seed_limit, 0);
+        assert!(!cfg.skip_media_only);
+    }
+
+    #[test]
+    fn seed_pause_within_jitter_bounds() {
+        for _ in 0..50 {
+            let ms = seed_pause_ms();
+            assert!((300..=900).contains(&ms), "pause {ms} out of bounds");
+        }
     }
 
     #[test]
@@ -1143,6 +1391,51 @@ mod tests {
         let (addr, handle) = spawn_server().await;
         assert_eq!(http_status(addr, "/healthz", None).await, 200);
         assert_eq!(http_status(addr, "/metrics", None).await, 200);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn readyz_reports_503_while_starting_and_200_when_ready() {
+        let state = test_state();
+        let ready = Arc::clone(&state.ready);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, build_router(state))
+                .await
+                .expect("serve");
+        });
+        let (status, body) = http_status_and_body(addr, "/readyz").await;
+        assert_eq!(status, 503);
+        assert!(body.contains("starting"));
+        ready.store(true, Ordering::Relaxed);
+        let (status, body) = http_status_and_body(addr, "/readyz").await;
+        assert_eq!(status, 200);
+        assert!(body.contains("ok"));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_exposes_seed_and_ingest_counters() {
+        let state = test_state();
+        state.metrics.inc_seeded();
+        state.metrics.inc_ingested();
+        state.metrics.inc_ingested();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, build_router(state))
+                .await
+                .expect("serve");
+        });
+        let (status, body) = http_status_and_body(addr, "/metrics").await;
+        assert_eq!(status, 200);
+        assert!(body.contains("mtproto_seeded_posts_total 1"));
+        assert!(body.contains("mtproto_ingested_posts_total 2"));
         handle.abort();
     }
 }

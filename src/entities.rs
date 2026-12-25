@@ -97,9 +97,10 @@ fn entity_to_span(entity: &MessageEntity, utf16: &[u16]) -> Option<Span> {
     let start = usize::try_from(offset).ok()?;
     let len = usize::try_from(length).ok()?;
     let end = start.checked_add(len)?;
-    if len == 0 || end > utf16.len() {
+    if len == 0 || start >= utf16.len() {
         return None;
     }
+    let end = end.min(utf16.len());
     Some(Span {
         start,
         end,
@@ -250,6 +251,32 @@ mod tests {
         assert_eq!(
             entities_to_html(text, &entities),
             "<b>Привет <i>мир</i></b>"
+        );
+    }
+
+    #[test]
+    fn clamps_span_extending_into_stripped_promo_and_drops_crlf_shift() {
+        let raw = "Первая\r\nВажно\r\nПодписаться";
+        let stripped = crate::store::strip_trailing_promo(raw, "Канал");
+        assert_eq!(stripped, "Первая\r\nВажно");
+        // UTF-16: "Первая"(6) + "\r\n"(2) + "Важно"(5) = 13; promo starts at 15.
+        let entities = vec![
+            MessageEntity::Bold(types::MessageEntityBold {
+                offset: 8,
+                length: 18,
+            }),
+            MessageEntity::Italic(types::MessageEntityItalic {
+                offset: 15,
+                length: 11,
+            }),
+            MessageEntity::Url(types::MessageEntityUrl {
+                offset: 8,
+                length: 18,
+            }),
+        ];
+        assert_eq!(
+            entities_to_html(&stripped, &entities),
+            "Первая\r<br/>\n<b>Важно</b>"
         );
     }
 }
