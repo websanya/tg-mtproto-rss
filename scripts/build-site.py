@@ -15,8 +15,8 @@ SITE = ROOT / "site"
 CHANGELOG = ROOT / "CHANGELOG.md"
 
 REPO = "tg-mtproto-rss"
-VERSION = "0.2.2"
-RELEASE_DATE = "2026-12-20"
+VERSION = "0.3.0"
+RELEASE_DATE = "2026-12-25"
 ORIGIN = "https://websanya.github.io"
 BASE_URL = f"{ORIGIN}/{REPO}/"
 RU_URL = f"{ORIGIN}/{REPO}/ru/"
@@ -57,9 +57,11 @@ CONTENT = {
         "eyebrow": f"Rust · grammers 0.12 · v{VERSION}",
         "h1": "Passive Rust MTProto bridge from private Telegram channels to RSS",
         "lead": (
-            "tg-mtproto-rss subscribes to live MTProto updates without polling or history scraping, "
-            "stores recent posts in a bundled SQLite ring buffer, and serves authenticated RSS 2.0 "
-            "feeds for Miniflux, FreshRSS, or local LLM tools."
+            "tg-mtproto-rss gives an empty channel a one-time bounded seed of up to "
+            "cold_start_seed_limit latest posts (default 15), then stays strictly passive on "
+            "stream_updates with zero polling loops, keeps recent posts in a cleaned SQLite "
+            "ring buffer, and serves authenticated RSS 2.0 feeds for Miniflux, FreshRSS, or "
+            "local LLM tools."
         ),
         "cta_gh": "View on GitHub",
         "cta_install": "Setup steps",
@@ -79,7 +81,7 @@ CONTENT = {
         "cards": [
             (
                 "Zero polling",
-                "Listens passively to grammers-client update streams. Never calls GetHistory in loops, avoiding aggressive scraping traffic.",
+                "Seeds an empty channel once with up to cold_start_seed_limit latest posts (default 15, 0 disables), then stays strictly passive on grammers-client stream_updates. Never calls GetHistory in loops, avoiding aggressive scraping traffic.",
             ),
             (
                 "SQLite ring buffer",
@@ -105,11 +107,11 @@ CONTENT = {
         "faqs": [
             (
                 "Does it backfill old channel history?",
-                "No. By design it only records posts arriving after the daemon starts, keeping API usage minimal and passive.",
+                "By default an empty channel gets a one-time seed of up to 15 latest posts (cold_start_seed_limit, set 0 to disable). After the seed only live updates are recorded, with zero history polling.",
             ),
             (
                 "Does it download or proxy media files?",
-                "No. RSS items carry cleaned post text and direct t.me/c/... links so disk and bandwidth stay tiny.",
+                "No. skip_media_only (default true) skips media-only posts without captions, and false keeps [Photo]/[Document] placeholders. strip_trailing_promo trims trailing subscribe and footer lines. RSS items carry cleaned post text and direct t.me/c/... links, so disk and bandwidth stay tiny.",
             ),
             (
                 "Why is it separate from station-suite?",
@@ -125,6 +127,7 @@ CONTENT = {
             "Bundled SQLite WAL ring buffer per channel",
             "Echo-free 2FA login via rpassword and 0600 session file",
             "Fail-closed Bearer authentication and non-root systemd unit",
+            "One-time cold-start seed for empty channels, skip_media_only and strip_trailing_promo text cleanup, /readyz probe, and scalar counters (mtproto_seeded_posts_total, mtproto_ingested_posts_total)",
         ],
         "breadcrumb_home": "websanya Open Source",
     },
@@ -142,9 +145,11 @@ CONTENT = {
         "eyebrow": f"Rust · grammers 0.12 · v{VERSION}",
         "h1": "Пассивный MTProto-мост из закрытых Telegram-каналов в RSS",
         "lead": (
-            "tg-mtproto-rss подписывается на входящие обновления MTProto без поллинга и парсинга "
-            "истории, складывает свежие посты во встроенный кольцевой буфер SQLite и отдает "
-            "защищенные RSS 2.0 ленты для Miniflux, FreshRSS или MCP-сервера."
+            "tg-mtproto-rss один раз наполняет пустой канал последними постами (до "
+            "cold_start_seed_limit штук, по умолчанию 15), дальше строго пассивно слушает "
+            "stream_updates без циклов поллинга, хранит свежие посты в очищенном кольцевом "
+            "буфере SQLite и отдает защищенные RSS 2.0 ленты для Miniflux, FreshRSS или "
+            "MCP-сервера."
         ),
         "cta_gh": "Открыть на GitHub",
         "cta_install": "Настройка и вход",
@@ -164,7 +169,7 @@ CONTENT = {
         "cards": [
             (
                 "Без поллинга",
-                "Слушает только живой поток обновлений grammers-client. Не дергает GetHistory по таймеру и не скрейпит архивы.",
+                "Один раз наполняет пустой канал постами (cold_start_seed_limit, по умолчанию 15, 0 отключает), затем строго пассивно слушает stream_updates grammers-client. Не дергает GetHistory по таймеру и не скрейпит архивы.",
             ),
             (
                 "Кольцевой буфер SQLite",
@@ -190,11 +195,11 @@ CONTENT = {
         "faqs": [
             (
                 "Выгружается ли старая история канала?",
-                "Нет. В ленту попадают только новые посты, пришедшие после запуска демона, чтобы не создавать лишнюю нагрузку на MTProto API.",
+                "По умолчанию пустой канал один раз наполняется свежими постами (до 15 штук, cold_start_seed_limit, 0 отключает). После этого в ленту попадают только живые обновления, без циклов опроса истории.",
             ),
             (
                 "Скачиваются ли фото и видео?",
-                "Нет. В RSS уходит очищенный текст и прямая ссылка t.me/c/..., поэтому база остается компактной.",
+                "Нет. skip_media_only (по умолчанию true) пропускает посты только с медиа без текста, а false оставляет плейсхолдеры. strip_trailing_promo обрезает хвостовые строки с подписками и футерами. В RSS уходит очищенный текст и прямая ссылка t.me/c/..., поэтому база остается компактной.",
             ),
             (
                 "Почему проект вынесен отдельно от station-suite?",
@@ -210,6 +215,7 @@ CONTENT = {
             "Встроенный кольцевой буфер SQLite WAL по каналам",
             "Ввод 2FA-пароля без эха (rpassword) и права 0600 на session.json",
             "Fail-closed Bearer-авторизация и systemd-юнит без прав root",
+            "Одноразовый cold-start seed для пустых каналов, очистка текста skip_media_only и strip_trailing_promo, проба /readyz и счетчики (mtproto_seeded_posts_total, mtproto_ingested_posts_total)",
         ],
         "breadcrumb_home": "websanya Open Source",
     },
@@ -487,11 +493,12 @@ def render_sitemap() -> str:
 def render_llms() -> str:
     return f"""# {REPO}
 
-> Passive, event-driven MTProto Telegram-to-RSS 2.0 bridge written in Rust on grammers 0.12 by Alexander Goncharov (websanya). Subscribes to live incoming channel updates with zero polling or history scraping, stores posts in a bundled SQLite WAL ring buffer, supports SOCKS5 proxies, and serves Bearer-authenticated RSS feeds.
+> Passive, event-driven MTProto Telegram-to-RSS 2.0 bridge written in Rust on grammers 0.12 by Alexander Goncharov (websanya). Gives an empty channel a one-time bounded seed (cold_start_seed_limit, default 15), then stays strictly passive on stream_updates with zero polling loops, stores posts in a bundled SQLite WAL ring buffer, supports SOCKS5 proxies, and serves Bearer-authenticated RSS feeds.
 
 ### Scope and non-goals
-- Strictly passive MTProto client; no GetHistory scraping or polling loops.
-- No historical backfill and no media file proxying or downloads.
+- Strictly passive MTProto client; an empty channel gets one bounded seed pass (default 15), then no GetHistory scraping or polling loops.
+- Text cleanup via skip_media_only (default true) and strip_trailing_promo; readiness via /readyz plus scalar counters mtproto_seeded_posts_total and mtproto_ingested_posts_total.
+- No media file proxying or downloads.
 - Requires your own Telegram api_id and api_hash; users are responsible for Telegram Terms of Service compliance.
 - Release version `{VERSION}`, last updated `{RELEASE_DATE}`.
 

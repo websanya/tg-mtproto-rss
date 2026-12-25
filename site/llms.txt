@@ -1,12 +1,13 @@
 # tg-mtproto-rss
 
-> Passive, event-driven MTProto Telegram-to-RSS 2.0 bridge written in Rust on grammers 0.12 by Alexander Goncharov (websanya). Subscribes to live incoming channel updates with zero polling or history scraping, stores posts in a bundled SQLite WAL ring buffer, supports SOCKS5 proxies, and serves Bearer-authenticated RSS feeds.
+> Passive, event-driven MTProto Telegram-to-RSS 2.0 bridge written in Rust on grammers 0.12 by Alexander Goncharov (websanya). Gives an empty channel a one-time bounded seed (cold_start_seed_limit, default 15), then stays strictly passive on stream_updates with zero polling loops, stores posts in a bundled SQLite WAL ring buffer, supports SOCKS5 proxies, and serves Bearer-authenticated RSS feeds.
 
 ### Scope and non-goals
-- Strictly passive MTProto client; no GetHistory scraping or polling loops.
-- No historical backfill and no media file proxying or downloads.
+- Strictly passive MTProto client; an empty channel gets one bounded seed pass (default 15), then no GetHistory scraping or polling loops.
+- Text cleanup via skip_media_only (default true) and strip_trailing_promo; readiness via /readyz plus scalar counters mtproto_seeded_posts_total and mtproto_ingested_posts_total.
+- No media file proxying or downloads.
 - Requires your own Telegram api_id and api_hash; users are responsible for Telegram Terms of Service compliance.
-- Release version `0.2.2`, last updated `2026-12-20`.
+- Release version `0.3.0`, last updated `2026-12-25`.
 
 ## Project pages
 - [tg-mtproto-rss landing (EN)](https://websanya.github.io/tg-mtproto-rss/): Overview, security posture, setup steps, and FAQ

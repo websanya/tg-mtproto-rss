@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2026-12-25
 
 ### Added
 - One-time bounded cold-start seed (`cold_start_seed_limit`, default `15`): channels whose ring buffer is still empty at first start get their latest posts seeded once, so a fresh feed is not empty; after the seed the daemon stays strictly passive on `stream_updates` (no history polling).
