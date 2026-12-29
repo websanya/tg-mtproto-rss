@@ -2,6 +2,10 @@
 
 [Русский](README.ru.md) | [Project page](https://websanya.github.io/tg-mtproto-rss/)
 
+[![CI](https://github.com/websanya/tg-mtproto-rss/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/websanya/tg-mtproto-rss/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/websanya/tg-mtproto-rss)](https://github.com/websanya/tg-mtproto-rss/releases/latest)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-green)](#license)
+
 A passive, event-driven MTProto Telegram-to-RSS bridge written in Rust on top of `grammers`. It listens for incoming channel posts and serves them as authenticated RSS 2.0 feeds from a local SQLite ring buffer.
 
 This tool connects as a Telegram user client using your own `api_id` and `api_hash`. Besides a one-time, bounded cold-start seed for empty channels (`cold_start_seed_limit`, default `15`), it never polls or scrapes channel history and stays strictly passive on `stream_updates`, which lowers flood risk, but **running any MTProto userbot carries real account ban risk under Telegram's Terms of Service**. Use a dedicated spare account with a real SIM, keep `session.json` private, and never run two processes against the same session file.
@@ -64,6 +68,10 @@ docker compose up -d
 - [tonearm](https://websanya.github.io/tonearm/): headless Apple Music daemon in Rust (HTTP/MP3, REST/SSE, MCP, voice webhook)
 - [station-suite](https://websanya.github.io/station-suite/): hardware LED/telemetry daemon and MCP server for rooted smart speakers
 - [All projects by websanya](https://websanya.github.io/)
+
+---
+
+[Support development of tg-mtproto-rss on Boosty](https://boosty.to/websanya)
 
 ## License
 

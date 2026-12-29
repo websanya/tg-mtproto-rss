@@ -2,6 +2,10 @@
 
 [English](README.md) | [Страница проекта](https://websanya.github.io/tg-mtproto-rss/ru/)
 
+[![CI](https://github.com/websanya/tg-mtproto-rss/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/websanya/tg-mtproto-rss/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/websanya/tg-mtproto-rss)](https://github.com/websanya/tg-mtproto-rss/releases/latest)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-green)](#лицензия)
+
 Пассивный событийный мост из закрытых Telegram-каналов в RSS 2.0 на Rust (`grammers`). Демон подписывается только на входящие обновления и отдает ленты с Bearer-авторизацией из локального кольцевого буфера SQLite.
 
 Утилита подключается к Telegram как пользовательский MTProto-клиент с вашими `api_id` и `api_hash`. Помимо разовой ограниченной начальной выгрузки для пустых каналов (`cold_start_seed_limit`, по умолчанию `15`), обхода истории и периодического поллинга нет: дальше демон строго пассивен на `stream_updates`, что снижает риск флуд-блокировок, но **любой MTProto-юзербот несет реальный риск бана аккаунта по правилам Telegram ToS**. Используйте отдельный резервный аккаунт с реальной SIM, храните `session.json` закрытым и никогда не запускайте два процесса с одной сессией.
@@ -64,6 +68,10 @@ docker compose up -d
 - [tonearm](https://websanya.github.io/tonearm/ru/): headless-демон Apple Music на Rust (HTTP/MP3, REST/SSE, MCP, voice-webhook)
 - [station-suite](https://websanya.github.io/station-suite/ru/): аппаратный LED-демон, телеметрия и MCP-сервер для рутованных умных колонок
 - [Все проекты websanya](https://websanya.github.io/ru/)
+
+---
+
+[Поддержать разработку tg-mtproto-rss на Boosty](https://boosty.to/websanya)
 
 ## Лицензия
 
