@@ -25,6 +25,7 @@ max_posts_per_channel = 50
 ```bash
 docker compose run --rm -it tg-mtproto-rss --config /etc/tg-mtproto-rss/config.toml --login
 docker compose run --rm -it tg-mtproto-rss --config /etc/tg-mtproto-rss/config.toml --list-channels
+docker compose run --rm -it tg-mtproto-rss --config /etc/tg-mtproto-rss/config.toml --list-channels --private-only
 ```
 
 Add the returned `[[channels]]` entries into `config/config.toml`, then start the daemon:

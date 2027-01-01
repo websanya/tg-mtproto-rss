@@ -233,21 +233,24 @@ fn load_secrets(require_token: bool) -> Result<Secrets, String> {
 // CLI
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct CliFlags {
     config: Option<String>,
     dry_run: bool,
     login: bool,
     list_channels: bool,
+    private_only: bool,
     version: bool,
     healthcheck: bool,
 }
 
-fn parse_args(argv: &[String]) -> CliFlags {
+fn parse_args_inner(argv: &[String]) -> Result<CliFlags, String> {
     let mut flags = CliFlags {
         config: None,
         dry_run: false,
         login: false,
         list_channels: false,
+        private_only: false,
         version: false,
         healthcheck: false,
     };
@@ -256,8 +259,7 @@ fn parse_args(argv: &[String]) -> CliFlags {
         match argv[i].as_str() {
             "--config" => {
                 if i + 1 >= argv.len() {
-                    eprintln!("--config requires a path");
-                    std::process::exit(2);
+                    return Err("--config requires a path".to_string());
                 }
                 flags.config = Some(argv[i + 1].clone());
                 i += 2;
@@ -274,6 +276,10 @@ fn parse_args(argv: &[String]) -> CliFlags {
                 flags.list_channels = true;
                 i += 1;
             }
+            "--private-only" => {
+                flags.private_only = true;
+                i += 1;
+            }
             "--version" | "-V" => {
                 flags.version = true;
                 i += 1;
@@ -283,12 +289,24 @@ fn parse_args(argv: &[String]) -> CliFlags {
                 i += 1;
             }
             other => {
-                eprintln!("unknown argument: {other}");
-                std::process::exit(2);
+                return Err(format!("unknown argument: {other}"));
             }
         }
     }
-    flags
+    if flags.private_only && !flags.list_channels {
+        return Err("--private-only requires --list-channels".to_string());
+    }
+    Ok(flags)
+}
+
+fn parse_args(argv: &[String]) -> CliFlags {
+    match parse_args_inner(argv) {
+        Ok(flags) => flags,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
 }
 
 fn run_healthcheck(listen: &str) -> bool {
@@ -426,13 +444,57 @@ async fn do_login(cfg: &BridgeConfig) -> Result<(), RunError> {
     outcome
 }
 
+fn pick_public_username<'a>(
+    primary: Option<&'a str>,
+    usernames: Option<&'a [grammers_tl_types::enums::Username]>,
+) -> Option<&'a str> {
+    if let Some(u) = primary.map(str::trim).filter(|u| !u.is_empty()) {
+        return Some(u);
+    }
+    for entry in usernames.unwrap_or(&[]) {
+        let grammers_tl_types::enums::Username::Username(u) = entry;
+        if u.active && !u.username.trim().is_empty() {
+            return Some(u.username.trim());
+        }
+    }
+    None
+}
+
+fn channel_public_username(ch: &grammers_tl_types::types::Channel) -> Option<&str> {
+    pick_public_username(ch.username.as_deref(), ch.usernames.as_deref())
+}
+
+fn folder_label_for_id(folder_id: Option<i32>) -> &'static str {
+    if folder_id == Some(1) {
+        "archived"
+    } else {
+        "feed"
+    }
+}
+
+fn dialog_folder_label(dialog: &grammers_tl_types::enums::Dialog) -> &'static str {
+    match dialog {
+        grammers_tl_types::enums::Dialog::Dialog(dlg) => folder_label_for_id(dlg.folder_id),
+        _ => "feed",
+    }
+}
+
+fn sanitize_tsv_field(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 // ---------------------------------------------------------------------------
 // --list-channels
 // ---------------------------------------------------------------------------
 
-async fn do_list_channels(cfg: &BridgeConfig) -> Result<(), RunError> {
+async fn do_list_channels(cfg: &BridgeConfig, private_only: bool) -> Result<(), RunError> {
     let secrets = load_secrets(false).map_err(RunError::fatal_auth)?;
     let session = build_session(cfg, secrets.session_key.clone(), false)?;
+    let session_clone = Arc::clone(&session);
     let (pool_task, _updates, handle, client) = build_pool(cfg, session, secrets.api_id);
 
     let outcome = async {
@@ -449,10 +511,22 @@ async fn do_list_channels(cfg: &BridgeConfig) -> Result<(), RunError> {
         loop {
             match dialogs.next().await {
                 Ok(Some(d)) => {
-                    let p = d.peer();
-                    if p.id().kind() == grammers_session::types::PeerKind::Channel {
-                        if let Some(bid) = p.id().bare_id() {
-                            println!("{bid}\t{}", p.name().unwrap_or(""));
+                    let peer = d.peer();
+                    if let grammers_client::peer::Peer::Channel(ch) = peer {
+                        if ch.raw.left {
+                            continue;
+                        }
+                        if private_only && channel_public_username(&ch.raw).is_some() {
+                            continue;
+                        }
+                        let Some(bid) = ch.id().bare_id() else {
+                            continue;
+                        };
+                        let clean_title = sanitize_tsv_field(ch.title());
+                        if private_only {
+                            println!("{bid}\t{}\t{clean_title}", dialog_folder_label(&d.raw));
+                        } else {
+                            println!("{bid}\t{clean_title}");
                         }
                     }
                 }
@@ -469,6 +543,9 @@ async fn do_list_channels(cfg: &BridgeConfig) -> Result<(), RunError> {
                     _ => return Err(RunError::from_invocation("iter_dialogs", e)),
                 },
             }
+        }
+        if let Err(e) = session_clone.mark_peer_cache_warmed() {
+            eprintln!("warning: failed to persist peer_cache_warmed flag: {e}");
         }
         Ok(())
     }
@@ -608,7 +685,10 @@ fn ingest_message(
     } else {
         media_tag.unwrap_or("[Media]")
     };
-    let username = msg.peer().and_then(|p| p.username());
+    let username = msg.peer().and_then(|p| match p {
+        grammers_client::peer::Peer::Channel(ch) => channel_public_username(&ch.raw),
+        other => other.username().filter(|u| !u.trim().is_empty()),
+    });
 
     let post = Post {
         channel_id: cid,
@@ -649,6 +729,9 @@ async fn warm_channel_peer_cache(
     session: &Arc<session::FileSession>,
     wanted: &HashSet<i64>,
 ) -> Result<(), RunError> {
+    if wanted.is_empty() {
+        return Ok(());
+    }
     if session.is_peer_cache_warmed() {
         return Ok(());
     }
@@ -1177,7 +1260,7 @@ async fn main() {
     }
 
     if flags.list_channels {
-        if let Err(e) = do_list_channels(&cfg).await {
+        if let Err(e) = do_list_channels(&cfg, flags.private_only).await {
             eprintln!("error: {}", e.message);
             std::process::exit(e.exit_code);
         }
@@ -1365,6 +1448,70 @@ mod tests {
         assert!(!constant_time_eq(b"t0k3n", b"t0k3nX"));
         assert!(!constant_time_eq(b"t0k3n", b"t0k0n"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn parse_args_private_only_requires_list_channels() {
+        let argv: Vec<String> = ["--list-channels", "--private-only"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let flags = parse_args_inner(&argv).expect("both flags set");
+        assert!(flags.list_channels);
+        assert!(flags.private_only);
+
+        let argv: Vec<String> = ["--private-only"].iter().map(|s| s.to_string()).collect();
+        let err = parse_args_inner(&argv).expect_err("solo --private-only is rejected");
+        assert_eq!(err, "--private-only requires --list-channels");
+    }
+
+    #[test]
+    fn pick_public_username_checks_primary_and_active_collectible() {
+        assert_eq!(pick_public_username(None, None), None);
+        assert_eq!(pick_public_username(Some("pubchan"), None), Some("pubchan"));
+        assert_eq!(
+            pick_public_username(
+                Some("  "),
+                Some(&[] as &[grammers_tl_types::enums::Username]),
+            ),
+            None
+        );
+
+        let collectibles = vec![
+            grammers_tl_types::enums::Username::Username(grammers_tl_types::types::Username {
+                editable: false,
+                active: false,
+                deletable: false,
+                expired: false,
+                username: "colchan".to_string(),
+            }),
+            grammers_tl_types::enums::Username::Username(grammers_tl_types::types::Username {
+                editable: false,
+                active: true,
+                deletable: false,
+                expired: false,
+                username: "colchan2".to_string(),
+            }),
+        ];
+        assert_eq!(
+            pick_public_username(None, Some(&collectibles)),
+            Some("colchan2")
+        );
+    }
+
+    #[test]
+    fn folder_label_detects_archive() {
+        assert_eq!(folder_label_for_id(Some(1)), "archived");
+        assert_eq!(folder_label_for_id(Some(2)), "feed");
+        assert_eq!(folder_label_for_id(None), "feed");
+    }
+
+    #[test]
+    fn sanitize_tsv_field_replaces_control_whitespace() {
+        assert_eq!(sanitize_tsv_field("a\tb\rc\nd"), "a b c d");
+        assert_eq!(sanitize_tsv_field("  padded  "), "padded");
+        assert_eq!(sanitize_tsv_field("\t\n  x  \r\n"), "x");
+        assert_eq!(sanitize_tsv_field("ok\x1b[31mred"), "ok [31mred");
     }
 
     #[tokio::test]
