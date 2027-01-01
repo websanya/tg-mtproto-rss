@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.1] - 2027-01-02
+
+### Added
+- `--private-only` flag for `--list-channels` prints only active private broadcast channels as `channel_id<TAB>folder<TAB>title`, where `folder` is `feed` or `archived`.
+
+### Fixed
+- `--list-channels` filters to active broadcast channels only, excluding supergroups, chats, users, and left channels, and marks `peer_cache_warmed` after a complete scan.
+- `ingest_message` checks active collectible `usernames` in addition to the primary `username`.
+- `warm_channel_peer_cache` returns early when `channels` is empty instead of falsely marking the cache warmed.
+
+### Changed
+- Updated `tokio` to `1.55.0` and refreshed the `rust` Docker builder base image digest (Dependabot PRs #15, #16, #17).
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

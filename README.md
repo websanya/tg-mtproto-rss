@@ -44,6 +44,10 @@ sudo systemd-run --pty --uid=tg-mtproto-rss --gid=tg-mtproto-rss \
 sudo systemd-run --pty --uid=tg-mtproto-rss --gid=tg-mtproto-rss \
   -p EnvironmentFile=/etc/tg-mtproto-rss/runtime.env \
   /usr/local/bin/tg-mtproto-rss --config /etc/tg-mtproto-rss/config.toml --list-channels
+
+sudo systemd-run --pty --uid=tg-mtproto-rss --gid=tg-mtproto-rss \
+  -p EnvironmentFile=/etc/tg-mtproto-rss/runtime.env \
+  /usr/local/bin/tg-mtproto-rss --config /etc/tg-mtproto-rss/config.toml --list-channels --private-only
 ```
 
 Put the returned channel IDs into `config/tg-mtproto-rss.example.toml` (copied to `/etc/tg-mtproto-rss/config.toml`), then enable `tg-mtproto-rss.service`.
